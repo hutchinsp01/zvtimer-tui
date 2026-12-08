@@ -1,0 +1,1394 @@
+//! Application state and behaviour, independent of how it is drawn.
+//!
+//! Time is always passed in rather than read from the clock, so everything
+//! here can be driven deterministically from tests.
+
+use std::mem;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use chrono::Local;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::input::{HoldDetector, HoldEvent};
+use crate::scramble::ScrambleQueue;
+use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
+use crate::stats::SessionStats;
+use crate::storage::{SessionId, SessionSummary, SolveFile};
+use crate::timer::Timer;
+
+const START_KEY: KeyCode = KeyCode::Char(' ');
+/// The longest session name that can be typed.
+const MAX_NAME_LENGTH: usize = 30;
+
+/// A question in the footer. It takes over the keyboard until it is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    /// Whether to go ahead with something that can't be undone. Answered
+    /// with y, or any other key for no.
+    Confirm(Confirm),
+    /// What a session should be called. Answered by typing a name.
+    Name(NamePrompt),
+}
+
+/// Something that is only done once the user has said yes to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    /// Deleting the selected solve.
+    DeleteSolve,
+    /// Deleting a session and its solves.
+    DeleteSession(SessionId),
+    /// Merging a session into the current one.
+    MergeSession(SessionId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamePrompt {
+    pub purpose: NameFor,
+    /// What has been typed so far.
+    pub input: String,
+    /// The name used if nothing is typed.
+    pub default: String,
+}
+
+/// What a name is being asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameFor {
+    /// A new, empty session.
+    NewSession,
+    /// The session that the selected solve and every newer one will move to.
+    Split,
+    /// A session being renamed.
+    Rename(SessionId),
+}
+
+pub struct App {
+    pub timer: Timer,
+    /// The current session's solves, oldest first.
+    pub solves: Vec<Solve>,
+    pub stats: SessionStats,
+    /// Every session in the file, in the order they are listed. One of them
+    /// is the current session.
+    pub sessions: Vec<SessionSummary>,
+    /// The scramble for the next solve, once one has been generated.
+    pub scramble: Option<String>,
+    /// Index into `solves` of the solve the penalty, delete and split keys
+    /// act on.
+    pub selected: usize,
+    /// Index into `sessions` of the session highlighted in the session
+    /// picker, while the picker is open.
+    pub picker: Option<usize>,
+    /// A question waiting for the user's answer.
+    pub prompt: Option<Prompt>,
+    /// Something that went wrong which the user should know about.
+    pub error: Option<String>,
+    pub should_quit: bool,
+    hold: HoldDetector,
+    scrambles: ScrambleQueue,
+    file: SolveFile,
+}
+
+impl App {
+    /// `solves` are those of the file's current session. `hold_time` is how
+    /// long the start key must be held to arm the timer.
+    /// `key_releases_reported` says whether the terminal sends key-release
+    /// events.
+    pub fn new(
+        file: SolveFile,
+        solves: Vec<Solve>,
+        scrambles: ScrambleQueue,
+        hold_time: Duration,
+        key_releases_reported: bool,
+    ) -> Self {
+        let mut app = Self {
+            timer: Timer::new(hold_time),
+            selected: solves.len().saturating_sub(1),
+            solves,
+            stats: SessionStats::default(),
+            sessions: file.sessions(),
+            scramble: None,
+            picker: None,
+            prompt: None,
+            error: None,
+            should_quit: false,
+            hold: HoldDetector::new(key_releases_reported),
+            scrambles,
+            file,
+        };
+        app.refresh_stats();
+        app
+    }
+
+    pub fn file(&self) -> &SolveFile {
+        &self.file
+    }
+
+    pub fn selected_solve(&self) -> Option<&Solve> {
+        self.solves.get(self.selected)
+    }
+
+    pub fn current_session(&self) -> Option<&SessionSummary> {
+        self.sessions.iter().find(|session| session.is_current)
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&SessionSummary> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// True while something time-dependent is in progress and the app wants
+    /// to be ticked and redrawn frequently.
+    pub fn is_active(&self) -> bool {
+        !self.timer.is_idle() || !self.hold.is_idle()
+    }
+
+    /// Advances everything that depends on the passage of time.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(event) = self.hold.poll(now) {
+            self.on_hold_event(event);
+        }
+        self.timer.tick(now);
+        if self.scramble.is_none() {
+            self.scramble = self.scrambles.try_next();
+        }
+    }
+
+    pub fn handle_event(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Key(key) => self.handle_key(key, now),
+            // A key released while the terminal is unfocused is never
+            // reported, so don't keep waiting for it.
+            Event::FocusLost => {
+                self.hold.reset();
+                self.timer.cancel_hold();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, now: Instant) {
+        let is_start_key = key.code == START_KEY;
+
+        if key.kind == KeyEventKind::Release {
+            if is_start_key && let Some(event) = self.hold.on_release(now) {
+                self.on_hold_event(event);
+            }
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        if self.timer.is_running() {
+            // Any key stops the timer, which is easier to hit than space.
+            if key.kind == KeyEventKind::Press {
+                self.finish_solve(now);
+                if is_start_key {
+                    // Hands often rest on space after stopping. Don't let
+                    // that same press arm the next solve.
+                    self.hold.on_press(now);
+                    self.hold.suppress();
+                }
+            }
+            return;
+        }
+
+        // A prompt or the picker gets every key, space included, so the
+        // timer can't be started from underneath them.
+        if let Some(prompt) = self.prompt.take() {
+            self.answer_prompt(prompt, key);
+            return;
+        }
+        if let Some(highlighted) = self.picker {
+            self.handle_picker_key(highlighted, key);
+            return;
+        }
+
+        if is_start_key {
+            if let Some(event) = self.hold.on_press(now) {
+                self.on_hold_event(event);
+            }
+            return;
+        }
+
+        if self.timer.is_idle() {
+            self.handle_command(key);
+        }
+    }
+
+    fn handle_command(&mut self, key: KeyEvent) {
+        let code = lowercase(key.code);
+
+        // Moving through the list can auto-repeat; everything else acts once
+        // per press.
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => return self.select_newer(),
+            KeyCode::Down | KeyCode::Char('j') => return self.select_older(),
+            _ if key.kind != KeyEventKind::Press => return,
+            _ => {}
+        }
+
+        self.error = None;
+        match code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('2') => self.toggle_penalty(Penalty::PlusTwo),
+            KeyCode::Char('d') => self.toggle_penalty(Penalty::Dnf),
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                if !self.solves.is_empty() {
+                    self.prompt = Some(Prompt::Confirm(Confirm::DeleteSolve));
+                }
+            }
+            KeyCode::Char('n') => self.scramble = self.scrambles.try_next(),
+            KeyCode::Char('s') => {
+                self.picker = self.sessions.iter().position(|session| session.is_current);
+            }
+            KeyCode::Char('p') => self.ask_to_split(),
+            _ => {}
+        }
+    }
+
+    /// Handles a key while the session picker is open on the row
+    /// `highlighted`.
+    fn handle_picker_key(&mut self, highlighted: usize, key: KeyEvent) {
+        let code = lowercase(key.code);
+
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.picker = Some(highlighted.saturating_sub(1));
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last = self.sessions.len().saturating_sub(1);
+                self.picker = Some((highlighted + 1).min(last));
+                return;
+            }
+            _ if key.kind != KeyEventKind::Press => return,
+            _ => {}
+        }
+
+        self.error = None;
+        let Some(session) = self.sessions.get(highlighted).cloned() else {
+            self.picker = None;
+            return;
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => self.picker = None,
+            KeyCode::Enter => {
+                if session.is_current {
+                    self.picker = None;
+                } else if self.load_session(session.id) {
+                    self.picker = None;
+                    self.sessions_changed();
+                }
+            }
+            KeyCode::Char('n') => {
+                self.prompt = Some(Prompt::Name(NamePrompt {
+                    purpose: NameFor::NewSession,
+                    input: String::new(),
+                    default: self.new_session_name(),
+                }));
+            }
+            KeyCode::Char('r') => {
+                self.prompt = Some(Prompt::Name(NamePrompt {
+                    purpose: NameFor::Rename(session.id),
+                    input: session.name.clone(),
+                    default: session.name,
+                }));
+            }
+            KeyCode::Char('m') => {
+                if session.is_current {
+                    self.error =
+                        Some("Highlight another session to merge it into this one".to_owned());
+                } else {
+                    self.prompt = Some(Prompt::Confirm(Confirm::MergeSession(session.id)));
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if self.sessions.len() < 2 {
+                    self.error = Some("The only session can't be deleted".to_owned());
+                } else {
+                    self.prompt = Some(Prompt::Confirm(Confirm::DeleteSession(session.id)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn answer_prompt(&mut self, prompt: Prompt, key: KeyEvent) {
+        let action = match prompt {
+            Prompt::Name(name) => return self.edit_name(name, key),
+            Prompt::Confirm(action) => action,
+        };
+
+        // The answer is a single key press. Shift on its own isn't one: it
+        // is on the way to a capital Y.
+        if key.kind != KeyEventKind::Press || matches!(key.code, KeyCode::Modifier(_)) {
+            self.prompt = Some(prompt);
+            return;
+        }
+        if lowercase(key.code) != KeyCode::Char('y') {
+            return;
+        }
+        match action {
+            Confirm::DeleteSolve => self.delete_selected(),
+            Confirm::DeleteSession(id) => self.delete_session(id),
+            Confirm::MergeSession(id) => self.merge_session(id),
+        }
+    }
+
+    /// Handles a key while a session name is being typed.
+    fn edit_name(&mut self, mut name: NamePrompt, key: KeyEvent) {
+        let pressed = key.kind == KeyEventKind::Press;
+        let is_shortcut = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
+        match key.code {
+            KeyCode::Esc if pressed => return,
+            KeyCode::Enter if pressed => {
+                let typed = name.input.trim();
+                let chosen = if typed.is_empty() {
+                    name.default.as_str()
+                } else {
+                    typed
+                };
+                return self.name_chosen(name.purpose, chosen);
+            }
+            // The one key worth holding down.
+            KeyCode::Backspace => {
+                name.input.pop();
+            }
+            KeyCode::Char('u') if pressed && key.modifiers.contains(KeyModifiers::CONTROL) => {
+                name.input.clear();
+            }
+            KeyCode::Char(c) if pressed && !is_shortcut => {
+                if name.input.chars().count() < MAX_NAME_LENGTH {
+                    name.input.push(c);
+                }
+            }
+            _ => {}
+        }
+        self.prompt = Some(Prompt::Name(name));
+    }
+
+    fn name_chosen(&mut self, purpose: NameFor, name: &str) {
+        match purpose {
+            NameFor::NewSession => self.new_session(name),
+            NameFor::Split => self.split_session(name),
+            NameFor::Rename(id) => {
+                self.file.rename(id, name);
+                self.sessions_changed();
+            }
+        }
+    }
+
+    fn on_hold_event(&mut self, event: HoldEvent) {
+        match event {
+            // Without a scramble on screen there is nothing to solve yet.
+            HoldEvent::Down { since } => {
+                if self.scramble.is_some() {
+                    self.timer.hold_started(since);
+                }
+            }
+            HoldEvent::Up { at } => self.timer.hold_released(at),
+        }
+    }
+
+    fn finish_solve(&mut self, now: Instant) {
+        let Some(elapsed) = self.timer.stop(now) else {
+            return;
+        };
+        self.solves.push(Solve {
+            time_ms: elapsed.as_millis() as u64,
+            penalty: Penalty::None,
+            scramble: self.scramble.take().unwrap_or_default(),
+            comment: String::new(),
+            timestamp: unix_time(),
+        });
+        self.selected = self.solves.len() - 1;
+        self.scramble = self.scrambles.try_next();
+        self.error = None;
+        self.solves_changed();
+    }
+
+    /// The list shows the newest solve at the top, so "up" is newer.
+    fn select_newer(&mut self) {
+        if self.selected + 1 < self.solves.len() {
+            self.selected += 1;
+        }
+    }
+
+    fn select_older(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn select_newest(&mut self) {
+        self.selected = self.solves.len().saturating_sub(1);
+    }
+
+    /// Applies `penalty` to the selected solve, or clears it if it is
+    /// already applied.
+    fn toggle_penalty(&mut self, penalty: Penalty) {
+        let Some(solve) = self.solves.get_mut(self.selected) else {
+            return;
+        };
+        solve.penalty = if solve.penalty == penalty {
+            Penalty::None
+        } else {
+            penalty
+        };
+        self.solves_changed();
+    }
+
+    fn delete_selected(&mut self) {
+        if self.selected >= self.solves.len() {
+            return;
+        }
+        self.solves.remove(self.selected);
+        self.selected = self.selected.min(self.solves.len().saturating_sub(1));
+        self.solves_changed();
+    }
+
+    /// Makes another session the current one, in memory only. Returns
+    /// whether it could be: if not, the reason is in `error` and nothing has
+    /// changed.
+    fn load_session(&mut self, id: SessionId) -> bool {
+        match self.file.switch_to(id) {
+            Ok(solves) => {
+                self.solves = solves;
+                self.select_newest();
+                true
+            }
+            Err(error) => {
+                self.error = Some(format!("Can't open that session: {error:#}"));
+                false
+            }
+        }
+    }
+
+    fn new_session(&mut self, name: &str) {
+        self.file.create(name);
+        self.solves.clear();
+        self.select_newest();
+        // Having asked for a new session, the next thing to do is solve.
+        self.picker = None;
+        self.sessions_changed();
+    }
+
+    /// Asks what to call the session that the selected solve and every newer
+    /// one are about to be moved to.
+    fn ask_to_split(&mut self) {
+        if self.solves.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.error = Some(
+                "Splitting at the oldest solve would move every solve. Select a newer one."
+                    .to_owned(),
+            );
+            return;
+        }
+        self.prompt = Some(Prompt::Name(NamePrompt {
+            purpose: NameFor::Split,
+            input: String::new(),
+            default: self.new_session_name(),
+        }));
+    }
+
+    /// Moves the selected solve and every newer one to a new session, and
+    /// carries on in that one.
+    fn split_session(&mut self, name: &str) {
+        if self.selected == 0 || self.selected >= self.solves.len() {
+            return;
+        }
+        let moved = self.solves.split_off(self.selected);
+        self.file.split(&self.solves, &moved, name);
+        self.solves = moved;
+        self.select_newest();
+        self.sessions_changed();
+    }
+
+    /// Moves another session's solves into the current one, in the order
+    /// they were done, and removes it.
+    fn merge_session(&mut self, id: SessionId) {
+        if id == self.file.current() {
+            return;
+        }
+        let other = match self.file.solves(id) {
+            Ok(solves) => solves,
+            Err(error) => {
+                self.error = Some(format!("Not merged: {error:#}"));
+                return;
+            }
+        };
+        self.solves = merge_by_time(mem::take(&mut self.solves), other);
+        self.select_newest();
+        self.file.delete(id);
+        self.solves_changed();
+    }
+
+    fn delete_session(&mut self, id: SessionId) {
+        if id == self.file.current() {
+            // Another session has to take over first: the next in the list,
+            // or the one before if this is the last.
+            let Some(neighbour) = self.neighbour_of(id) else {
+                return;
+            };
+            if !self.load_session(neighbour) {
+                return;
+            }
+        }
+        self.file.delete(id);
+        self.sessions_changed();
+    }
+
+    fn neighbour_of(&self, id: SessionId) -> Option<SessionId> {
+        let place = self.sessions.iter().position(|session| session.id == id)?;
+        let neighbour = self
+            .sessions
+            .get(place + 1)
+            .or_else(|| self.sessions.get(place.checked_sub(1)?))?;
+        Some(neighbour.id)
+    }
+
+    /// A name to suggest for a new session: today's date, with a number
+    /// after it if there is already a session called that.
+    fn new_session_name(&self) -> String {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let is_taken = |name: &str| self.sessions.iter().any(|session| session.name == name);
+        if !is_taken(&today) {
+            return today;
+        }
+        (2..)
+            .map(|n| format!("{today} ({n})"))
+            .find(|name| !is_taken(name))
+            .unwrap_or(today)
+    }
+
+    /// Call after any change to `solves`: refreshes the stats and saves.
+    fn solves_changed(&mut self) {
+        self.refresh_stats();
+        let saved = self.file.save(&self.solves);
+        self.after_writing(saved);
+    }
+
+    /// Call after a change to the sessions that leaves `solves` matching
+    /// what the file already has for the current session, such as switching
+    /// to another one: refreshes the stats and saves.
+    fn sessions_changed(&mut self) {
+        self.refresh_stats();
+        let written = self.file.write();
+        self.after_writing(written);
+    }
+
+    fn after_writing(&mut self, result: Result<()>) {
+        if let Err(error) = result {
+            self.error = Some(format!("Not saved: {error:#}"));
+        }
+        self.sessions = self.file.sessions();
+        let last = self.sessions.len().saturating_sub(1);
+        self.picker = self.picker.map(|highlighted| highlighted.min(last));
+    }
+
+    fn refresh_stats(&mut self) {
+        let outcomes: Vec<Outcome> = self.solves.iter().map(Solve::outcome).collect();
+        self.stats = SessionStats::compute(&outcomes);
+    }
+}
+
+/// Letter keys do the same thing with shift or caps lock on.
+fn lowercase(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    }
+}
+
+fn unix_time() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scramble::Scrambler;
+    use crate::timer::TimerState;
+    use crossterm::event::ModifierKeyCode;
+    use std::thread;
+    use tempfile::TempDir;
+
+    struct Numbered(u32);
+
+    impl Scrambler for Numbered {
+        fn next_scramble(&mut self) -> String {
+            self.0 += 1;
+            format!("scramble {}", self.0)
+        }
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn key(code: KeyCode, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+    }
+
+    fn press(c: char) -> Event {
+        key(KeyCode::Char(c), KeyEventKind::Press)
+    }
+
+    fn repeat(c: char) -> Event {
+        key(KeyCode::Char(c), KeyEventKind::Repeat)
+    }
+
+    fn release(c: char) -> Event {
+        key(KeyCode::Char(c), KeyEventKind::Release)
+    }
+
+    /// An app saving to a temporary directory, with its first scramble
+    /// ("scramble 1") already on screen.
+    struct Harness {
+        app: App,
+        dir: TempDir,
+        /// The harness's notion of the current time.
+        now: Instant,
+    }
+
+    impl Harness {
+        fn new(key_releases_reported: bool) -> Self {
+            Self::with_solves(key_releases_reported, &[])
+        }
+
+        fn with_solves(key_releases_reported: bool, solves: &[Solve]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut file, _) = SolveFile::open(dir.path().join("solves.txt")).unwrap();
+            file.save(solves).unwrap();
+            Self::open(dir, key_releases_reported)
+        }
+
+        /// An app opened on a solves file with these contents.
+        fn with_file(contents: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("solves.txt"), contents).unwrap();
+            Self::open(dir, true)
+        }
+
+        fn open(dir: TempDir, key_releases_reported: bool) -> Self {
+            let (file, solves) = SolveFile::open(dir.path().join("solves.txt")).unwrap();
+            let scrambles = ScrambleQueue::spawn(|| Numbered(0));
+            let app = App::new(file, solves, scrambles, ms(300), key_releases_reported);
+
+            let mut harness = Self {
+                app,
+                dir,
+                now: Instant::now(),
+            };
+            harness.wait_for_scramble();
+            harness
+        }
+
+        /// The scramble thread runs in real time, so give it a moment.
+        fn wait_for_scramble(&mut self) {
+            while self.app.scramble.is_none() {
+                thread::sleep(ms(1));
+                self.app.tick(self.now);
+            }
+        }
+
+        /// Moves time forward and ticks.
+        fn advance(&mut self, by: Duration) {
+            self.now += by;
+            self.app.tick(self.now);
+        }
+
+        fn send(&mut self, event: Event) {
+            self.app.handle_event(event, self.now);
+        }
+
+        /// A full solve in a terminal that reports key releases.
+        fn solve(&mut self, time: Duration) {
+            self.send(press(' '));
+            self.advance(ms(400));
+            self.send(release(' '));
+            self.advance(time);
+            self.send(press(' '));
+            self.advance(ms(50));
+            self.send(release(' '));
+            self.wait_for_scramble();
+        }
+
+        fn saved(&self) -> Vec<Solve> {
+            SolveFile::open(self.dir.path().join("solves.txt"))
+                .unwrap()
+                .1
+        }
+
+        fn times(&self) -> Vec<String> {
+            self.app.solves.iter().map(Solve::display).collect()
+        }
+
+        fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                self.send(press(c));
+            }
+        }
+
+        fn enter(&mut self) {
+            self.send(key(KeyCode::Enter, KeyEventKind::Press));
+        }
+
+        fn clear_input(&mut self) {
+            self.send(Event::Key(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            )));
+        }
+
+        /// Each session's name and number of solves, in the order they are
+        /// listed, with a `*` on the current one.
+        fn sessions(&self) -> Vec<String> {
+            listing(&self.app.sessions)
+        }
+
+        /// The same, read back from the file.
+        fn saved_sessions(&self) -> Vec<String> {
+            let (file, _) = SolveFile::open(self.dir.path().join("solves.txt")).unwrap();
+            listing(&file.sessions())
+        }
+
+        /// The name being asked for, if one is.
+        fn name_prompt(&self) -> &NamePrompt {
+            match &self.app.prompt {
+                Some(Prompt::Name(name)) => name,
+                other => panic!("expected a name prompt, not {other:?}"),
+            }
+        }
+    }
+
+    fn listing(sessions: &[SessionSummary]) -> Vec<String> {
+        sessions
+            .iter()
+            .map(|session| {
+                let current = if session.is_current { "*" } else { "" };
+                format!("{current}{} ({})", session.name, session.solves)
+            })
+            .collect()
+    }
+
+    /// Two sessions whose solves were done turn about: "odd" at 10, 30 and
+    /// 50 seconds past the epoch, and "even" at 20 and 40. Each solve took
+    /// as many seconds as its timestamp.
+    const TWO_SESSIONS: &str = concat!(
+        r#"{"session1":[[[0,10000],"A","",10],[[0,30000],"A","",30],[[0,50000],"A","",50]],"#,
+        r#""session2":[[[0,20000],"B","",20],[[0,40000],"B","",40]],"#,
+        r#""properties":{"sessionN":2,"sessionData":"{"#,
+        r#"\"1\":{\"name\":\"odd\",\"opt\":{},\"rank\":1},"#,
+        r#"\"2\":{\"name\":\"even\",\"opt\":{},\"rank\":2}}"}}"#,
+    );
+
+    fn solve_of(time_ms: u64) -> Solve {
+        Solve {
+            time_ms,
+            penalty: Penalty::None,
+            scramble: "R U".to_owned(),
+            comment: String::new(),
+            timestamp: 1_795_000_000,
+        }
+    }
+
+    #[test]
+    fn holding_and_releasing_space_times_a_solve_and_records_it() {
+        let mut h = Harness::new(true);
+
+        h.send(press(' '));
+        assert!(matches!(h.app.timer.state(), TimerState::Holding { .. }));
+        h.advance(ms(350));
+        assert_eq!(h.app.timer.state(), TimerState::Ready);
+        h.send(release(' '));
+        assert!(h.app.timer.is_running());
+
+        h.advance(ms(12_340));
+        h.send(press(' '));
+
+        assert!(h.app.timer.is_idle());
+        assert_eq!(h.times(), ["12.34"]);
+        assert_eq!(h.app.solves[0].scramble, "scramble 1");
+        assert!(h.app.solves[0].timestamp > 1_700_000_000);
+        assert_eq!(h.saved(), h.app.solves);
+
+        h.wait_for_scramble();
+        assert_eq!(h.app.scramble.as_deref(), Some("scramble 2"));
+    }
+
+    #[test]
+    fn tapping_space_does_not_start_the_timer() {
+        let mut h = Harness::new(true);
+
+        h.send(press(' '));
+        h.advance(ms(100));
+        h.send(release(' '));
+        h.advance(ms(1000));
+
+        assert!(h.app.timer.is_idle());
+        assert_eq!(h.app.solves, []);
+    }
+
+    #[test]
+    fn resting_on_space_after_stopping_does_not_arm_the_next_solve() {
+        let mut h = Harness::new(true);
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        h.advance(ms(5000));
+
+        h.send(press(' '));
+        for _ in 0..30 {
+            h.advance(ms(30));
+            h.send(repeat(' '));
+        }
+        assert!(h.app.timer.is_idle());
+        h.send(release(' '));
+        h.advance(ms(500));
+
+        assert!(h.app.timer.is_idle());
+        assert_eq!(h.times(), ["5.00"]);
+    }
+
+    #[test]
+    fn any_key_stops_the_timer() {
+        let mut h = Harness::new(true);
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        h.advance(ms(8_000));
+
+        h.send(press('q'));
+
+        assert_eq!(h.times(), ["8.00"]);
+        assert!(!h.app.should_quit);
+    }
+
+    #[test]
+    fn the_timer_cannot_be_armed_before_a_scramble_is_ready() {
+        let mut h = Harness::new(true);
+        h.app.scramble = None;
+
+        h.send(press(' '));
+        h.now += ms(400);
+        h.send(release(' '));
+
+        assert!(h.app.timer.is_idle());
+    }
+
+    #[test]
+    fn losing_focus_abandons_a_hold() {
+        let mut h = Harness::new(true);
+        h.send(press(' '));
+        h.advance(ms(400));
+
+        h.send(Event::FocusLost);
+        h.send(release(' '));
+
+        assert!(h.app.timer.is_idle());
+    }
+
+    #[test]
+    fn works_in_terminals_that_only_report_presses() {
+        let mut h = Harness::new(false);
+
+        // Holding space: one press, then auto-repeat after the OS's delay.
+        h.send(press(' '));
+        h.advance(ms(225));
+        h.send(press(' '));
+        for _ in 0..10 {
+            h.advance(ms(30));
+            h.send(press(' '));
+        }
+        assert_eq!(h.app.timer.state(), TimerState::Ready);
+
+        // Letting go: the repeats stop, and the start is backdated to
+        // about when they did.
+        let last_repeat = h.now;
+        h.advance(ms(200));
+        assert_eq!(
+            h.app.timer.state(),
+            TimerState::Running {
+                started: last_repeat + ms(15)
+            }
+        );
+
+        // Stopping with a tap, resting briefly on the key.
+        h.now = last_repeat + ms(15) + ms(20_000);
+        h.send(press(' '));
+        assert_eq!(h.times(), ["20.00"]);
+        h.advance(ms(1500));
+        assert!(h.app.timer.is_idle());
+        assert!(!h.app.is_active());
+    }
+
+    #[test]
+    fn a_tap_does_nothing_in_terminals_that_only_report_presses() {
+        let mut h = Harness::new(false);
+
+        h.send(press(' '));
+        h.advance(ms(600));
+        assert!(h.app.timer.is_idle());
+        h.advance(ms(600));
+
+        assert!(h.app.timer.is_idle());
+        assert!(!h.app.is_active());
+    }
+
+    #[test]
+    fn penalties_toggle_on_the_selected_solve() {
+        let mut h = Harness::new(true);
+        h.solve(ms(10_000));
+        h.solve(ms(11_000));
+
+        h.send(press('2'));
+        assert_eq!(h.times(), ["10.00", "13.00+"]);
+        h.send(press('d'));
+        assert_eq!(h.times(), ["10.00", "DNF"]);
+        assert_eq!(h.saved()[1].penalty, Penalty::Dnf);
+        h.send(press('d'));
+        assert_eq!(h.times(), ["10.00", "11.00"]);
+
+        h.send(press('j'));
+        h.send(press('2'));
+        assert_eq!(h.times(), ["12.00+", "11.00"]);
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(h.app.stats.best, Some(11_000));
+    }
+
+    #[test]
+    fn deleting_asks_for_confirmation() {
+        let mut h = Harness::with_solves(
+            true,
+            &[solve_of(10_000), solve_of(11_000), solve_of(12_000)],
+        );
+
+        h.send(press('x'));
+        assert_eq!(h.app.prompt, Some(Prompt::Confirm(Confirm::DeleteSolve)));
+        h.send(press('n'));
+        assert_eq!(h.app.prompt, None);
+        assert_eq!(h.times(), ["10.00", "11.00", "12.00"]);
+        assert_eq!(
+            h.app.scramble.as_deref(),
+            Some("scramble 1"),
+            "the key was consumed"
+        );
+
+        h.send(press('x'));
+        h.send(press('y'));
+        assert_eq!(h.times(), ["10.00", "11.00"]);
+        assert_eq!(h.app.selected, 1);
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(h.app.stats.count, 2);
+    }
+
+    #[test]
+    fn deleting_with_nothing_to_delete_is_a_no_op() {
+        let mut h = Harness::new(true);
+
+        h.send(press('x'));
+
+        assert_eq!(h.app.prompt, None);
+    }
+
+    #[test]
+    fn selection_moves_through_the_list_and_stops_at_the_ends() {
+        let mut h = Harness::with_solves(
+            true,
+            &[solve_of(10_000), solve_of(11_000), solve_of(12_000)],
+        );
+        assert_eq!(h.app.selected, 2, "starts on the newest solve");
+
+        h.send(press('k'));
+        assert_eq!(h.app.selected, 2);
+        h.send(key(KeyCode::Down, KeyEventKind::Press));
+        h.send(key(KeyCode::Down, KeyEventKind::Repeat));
+        h.send(press('j'));
+        assert_eq!(h.app.selected, 0);
+        h.send(key(KeyCode::Up, KeyEventKind::Press));
+        assert_eq!(h.app.selected, 1);
+
+        h.solve(ms(9_000));
+        assert_eq!(h.app.selected, 3, "a new solve becomes the selection");
+    }
+
+    #[test]
+    fn n_skips_to_another_scramble() {
+        let mut h = Harness::new(true);
+
+        h.send(press('n'));
+        h.wait_for_scramble();
+
+        assert_eq!(h.app.scramble.as_deref(), Some("scramble 2"));
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_and_the_solve_is_kept() {
+        let mut h = Harness::new(true);
+        std::fs::create_dir(h.dir.path().join("solves.txt.tmp")).unwrap();
+
+        h.solve(ms(10_000));
+
+        assert_eq!(h.times(), ["10.00"]);
+        assert!(h.app.error.as_deref().unwrap().starts_with("Not saved: "));
+    }
+
+    #[test]
+    fn quits_on_q_and_ctrl_c() {
+        let mut h = Harness::new(true);
+        h.send(press('q'));
+        assert!(h.app.should_quit);
+
+        let mut h = Harness::new(true);
+        h.send(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(h.app.should_quit);
+    }
+
+    #[test]
+    fn s_opens_the_session_picker_on_the_current_session() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+        assert_eq!(h.sessions(), ["*odd (3)", "even (2)"]);
+        assert_eq!(h.app.picker, None);
+
+        h.send(press('s'));
+        assert_eq!(h.app.picker, Some(0));
+
+        h.send(press('k'));
+        assert_eq!(h.app.picker, Some(0), "stops at the top");
+        h.send(press('j'));
+        h.send(key(KeyCode::Down, KeyEventKind::Repeat));
+        assert_eq!(h.app.picker, Some(1), "stops at the bottom");
+        h.send(key(KeyCode::Up, KeyEventKind::Press));
+        assert_eq!(h.app.picker, Some(0));
+        assert_eq!(h.app.selected, 2, "the solve list stays where it was");
+
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+        assert_eq!(h.app.picker, None);
+    }
+
+    #[test]
+    fn q_closes_the_picker_rather_than_quitting() {
+        let mut h = Harness::new(true);
+
+        h.send(press('s'));
+        h.send(press('q'));
+
+        assert_eq!(h.app.picker, None);
+        assert!(!h.app.should_quit);
+    }
+
+    #[test]
+    fn enter_switches_to_the_highlighted_session() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+
+        h.send(press('s'));
+        h.send(press('j'));
+        h.enter();
+
+        assert_eq!(h.app.picker, None);
+        assert_eq!(h.sessions(), ["odd (3)", "*even (2)"]);
+        assert_eq!(h.times(), ["20.00", "40.00"]);
+        assert_eq!(h.app.selected, 1, "on its newest solve");
+        assert_eq!(h.app.stats.count, 2);
+        assert_eq!(h.saved_sessions(), h.sessions(), "and is where it reopens");
+
+        h.solve(ms(9_000));
+        assert_eq!(h.sessions(), ["odd (3)", "*even (3)"]);
+        assert_eq!(h.saved(), h.app.solves);
+    }
+
+    #[test]
+    fn n_in_the_picker_starts_a_new_session() {
+        let mut h = Harness::with_solves(true, &[solve_of(10_000)]);
+
+        h.send(press('s'));
+        h.send(press('n'));
+        assert_eq!(h.name_prompt().purpose, NameFor::NewSession);
+        assert_eq!(h.name_prompt().input, "");
+        h.type_text("One Handed");
+        h.enter();
+
+        assert_eq!(h.app.prompt, None);
+        assert_eq!(h.app.picker, None, "ready to solve");
+        assert_eq!(h.sessions(), ["zvtimer (1)", "*One Handed (0)"]);
+        assert_eq!(h.app.solves, []);
+        assert_eq!(h.app.stats.count, 0);
+        assert_eq!(h.saved_sessions(), h.sessions());
+
+        h.solve(ms(12_000));
+        assert_eq!(h.sessions(), ["zvtimer (1)", "*One Handed (1)"]);
+        assert_eq!(h.saved(), h.app.solves);
+    }
+
+    #[test]
+    fn a_session_is_named_after_today_if_nothing_is_typed() {
+        let mut h = Harness::new(true);
+
+        h.send(press('s'));
+        h.send(press('n'));
+        let today = h.name_prompt().default.clone();
+        h.enter();
+
+        // 2026-12-08
+        let shape: String = today
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00");
+        assert_eq!(
+            h.sessions(),
+            ["zvtimer (0)".to_owned(), format!("*{today} (0)")]
+        );
+
+        // A second one that day gets a name of its own.
+        h.send(press('s'));
+        h.send(press('n'));
+        assert_eq!(h.name_prompt().default, format!("{today} (2)"));
+    }
+
+    #[test]
+    fn a_name_can_be_corrected_or_abandoned() {
+        let mut h = Harness::new(true);
+        h.send(press('s'));
+        h.send(press('n'));
+
+        h.type_text("abc");
+        h.send(key(KeyCode::Backspace, KeyEventKind::Press));
+        h.send(key(KeyCode::Backspace, KeyEventKind::Repeat));
+        assert_eq!(h.name_prompt().input, "a");
+        h.clear_input();
+        assert_eq!(h.name_prompt().input, "");
+        h.type_text(&"x".repeat(100));
+        assert_eq!(h.name_prompt().input, "x".repeat(MAX_NAME_LENGTH));
+
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+        assert_eq!(h.app.prompt, None);
+        assert_eq!(h.app.picker, Some(0), "back in the picker");
+        assert_eq!(h.sessions(), ["*zvtimer (0)"]);
+    }
+
+    #[test]
+    fn space_does_not_arm_the_timer_under_the_picker_or_a_prompt() {
+        let mut h = Harness::new(true);
+
+        h.send(press('s'));
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        h.advance(ms(100));
+        assert!(h.app.timer.is_idle());
+
+        h.send(press('n'));
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        h.advance(ms(100));
+        assert!(h.app.timer.is_idle());
+        assert_eq!(h.name_prompt().input, " ");
+
+        // And works again once they are out of the way.
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+        h.solve(ms(5_000));
+        assert_eq!(h.times(), ["5.00"]);
+    }
+
+    #[test]
+    fn m_merges_the_highlighted_session_into_the_current_one_by_time() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+
+        h.send(press('s'));
+        h.send(press('j'));
+        h.send(press('m'));
+        assert!(matches!(
+            h.app.prompt,
+            Some(Prompt::Confirm(Confirm::MergeSession(_)))
+        ));
+        h.send(press('y'));
+
+        assert_eq!(h.times(), ["10.00", "20.00", "30.00", "40.00", "50.00"]);
+        assert_eq!(h.sessions(), ["*odd (5)"]);
+        assert_eq!(h.app.picker, Some(0), "still open, on a row that exists");
+        assert_eq!(h.app.selected, 4);
+        assert_eq!(h.app.stats.count, 5);
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(h.saved_sessions(), h.sessions());
+    }
+
+    #[test]
+    fn merging_needs_another_session_and_a_yes() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+        h.send(press('s'));
+
+        h.send(press('m'));
+        assert_eq!(h.app.prompt, None);
+        assert!(h.app.error.as_deref().unwrap().contains("another session"));
+
+        h.send(press('j'));
+        h.send(press('m'));
+        assert_eq!(h.app.error, None);
+        h.send(press('n'));
+        assert_eq!(h.app.prompt, None);
+        assert_eq!(h.sessions(), ["*odd (3)", "even (2)"]);
+        assert_eq!(h.times(), ["10.00", "30.00", "50.00"]);
+    }
+
+    #[test]
+    fn p_splits_off_the_selected_solve_and_every_newer_one() {
+        let solves = [10_000, 11_000, 12_000, 13_000, 14_000].map(solve_of);
+        let mut h = Harness::with_solves(true, &solves);
+
+        h.send(press('j'));
+        h.send(press('j'));
+        h.send(press('p'));
+        assert_eq!(h.name_prompt().purpose, NameFor::Split);
+        h.type_text("new cube");
+        h.enter();
+
+        assert_eq!(h.sessions(), ["zvtimer (2)", "*new cube (3)"]);
+        assert_eq!(h.times(), ["12.00", "13.00", "14.00"]);
+        assert_eq!(h.app.selected, 2);
+        assert_eq!(h.app.stats.count, 3);
+        assert_eq!(h.app.stats.best, Some(12_000));
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(h.saved_sessions(), h.sessions());
+
+        // The older solves are still in the original.
+        h.send(press('s'));
+        h.send(press('k'));
+        h.enter();
+        assert_eq!(h.times(), ["10.00", "11.00"]);
+    }
+
+    #[test]
+    fn splitting_needs_solves_on_both_sides_of_the_cut() {
+        let mut h = Harness::with_solves(true, &[solve_of(10_000), solve_of(11_000)]);
+        h.send(press('j'));
+        h.send(press('p'));
+        assert_eq!(h.app.prompt, None);
+        assert!(h.app.error.as_deref().unwrap().contains("oldest solve"));
+
+        let mut h = Harness::new(true);
+        h.send(press('p'));
+        assert_eq!(h.app.prompt, None);
+        assert_eq!(h.app.error, None);
+    }
+
+    #[test]
+    fn r_renames_the_highlighted_session() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+
+        h.send(press('s'));
+        h.send(press('j'));
+        h.send(press('r'));
+        assert_eq!(h.name_prompt().input, "even", "starts from the name it has");
+        h.type_text("s & more");
+        h.enter();
+
+        assert_eq!(h.sessions(), ["*odd (3)", "evens & more (2)"]);
+        assert_eq!(h.app.picker, Some(1));
+        assert_eq!(h.saved_sessions(), h.sessions());
+
+        // Clearing the name leaves it as it was.
+        h.send(press('r'));
+        h.clear_input();
+        h.enter();
+        assert_eq!(h.sessions(), ["*odd (3)", "evens & more (2)"]);
+    }
+
+    #[test]
+    fn x_in_the_picker_deletes_a_session_after_asking() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+        h.send(press('s'));
+        h.send(press('j'));
+
+        h.send(press('x'));
+        assert!(matches!(
+            h.app.prompt,
+            Some(Prompt::Confirm(Confirm::DeleteSession(_)))
+        ));
+        h.send(press('n'));
+        assert_eq!(h.sessions(), ["*odd (3)", "even (2)"]);
+
+        h.send(press('x'));
+        h.send(press('y'));
+        assert_eq!(h.sessions(), ["*odd (3)"]);
+        assert_eq!(h.app.picker, Some(0));
+        assert_eq!(h.times(), ["10.00", "30.00", "50.00"]);
+        assert_eq!(h.saved_sessions(), h.sessions());
+    }
+
+    #[test]
+    fn deleting_the_current_session_moves_to_its_neighbour() {
+        let mut h = Harness::with_file(TWO_SESSIONS);
+
+        h.send(press('s'));
+        h.send(press('x'));
+        h.send(press('y'));
+
+        assert_eq!(h.sessions(), ["*even (2)"]);
+        assert_eq!(h.times(), ["20.00", "40.00"]);
+        assert_eq!(h.app.stats.count, 2);
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(h.saved_sessions(), h.sessions());
+    }
+
+    #[test]
+    fn the_only_session_cannot_be_deleted() {
+        let mut h = Harness::with_solves(true, &[solve_of(10_000)]);
+
+        h.send(press('s'));
+        h.send(press('x'));
+
+        assert_eq!(h.app.prompt, None);
+        assert!(h.app.error.as_deref().unwrap().contains("only session"));
+        assert_eq!(h.sessions(), ["*zvtimer (1)"]);
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_is_left_alone() {
+        let mut h =
+            Harness::with_file(r#"{"session1":[[[0,1000],"R","",1]],"session2":[["nope"]]}"#);
+        h.send(press('s'));
+        h.send(press('j'));
+
+        h.enter();
+        let error = h.app.error.as_deref().unwrap();
+        assert!(error.starts_with("Can't open that session: solve 1 in session2"));
+        assert_eq!(h.app.picker, Some(1));
+
+        h.send(press('m'));
+        h.send(press('y'));
+        let error = h.app.error.as_deref().unwrap();
+        assert!(error.starts_with("Not merged: solve 1 in session2"));
+
+        assert_eq!(h.sessions(), ["*zvtimer (1)", "2 (1)"]);
+        assert_eq!(h.times(), ["1.00"]);
+    }
+
+    #[test]
+    fn shift_on_its_own_does_not_answer_a_yes_or_no_question() {
+        let mut h = Harness::with_solves(true, &[solve_of(10_000), solve_of(11_000)]);
+
+        h.send(press('x'));
+        h.send(key(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyEventKind::Press,
+        ));
+        assert_eq!(h.app.prompt, Some(Prompt::Confirm(Confirm::DeleteSolve)));
+        h.send(press('Y'));
+
+        assert_eq!(h.times(), ["10.00"]);
+    }
+}

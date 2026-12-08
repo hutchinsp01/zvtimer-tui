@@ -1,0 +1,121 @@
+# zvtimer
+
+A Rubik's cube timer for the terminal. It shows a WCA-style 3x3x3 scramble,
+times the solve, and records it to a file in csTimer's export format. Solves
+are kept in sessions, which can be started, merged and split.
+
+## Running
+
+```bash
+cargo run --release
+```
+
+Solves are saved to `zvtimer/solves.txt` in your user data directory
+(`~/Library/Application Support` on macOS). To use a different file, pass its
+path:
+
+```bash
+cargo run --release -- ~/cubing/solves.txt
+```
+
+The file is created if it doesn't exist. `--hold-ms` changes how long space
+has to be held before the timer is armed (300 ms by default).
+
+## Keys
+
+| Key                   | Action                                          |
+| --------------------- | ----------------------------------------------- |
+| `space` (hold)        | Arm the timer. Release once it turns green to start. |
+| any key               | Stop the timer                                  |
+| `↑` `↓` / `k` `j`     | Select a solve                                  |
+| `2`                   | Toggle +2 on the selected solve                 |
+| `d`                   | Toggle DNF on the selected solve                |
+| `x`                   | Delete the selected solve (asks first)          |
+| `n`                   | Skip to another scramble                        |
+| `p`                   | Split the session at the selected solve         |
+| `s`                   | Open the session picker                         |
+| `q` / `ctrl-c`        | Quit                                            |
+
+## Sessions
+
+Each session has its own solves and statistics. The name of the current one
+is shown above the solve list, and the timer reopens in the session it was
+last in.
+
+`s` opens the session picker, which lists every session with its number of
+solves and the date of its last one:
+
+| Key                   | Action                                          |
+| --------------------- | ----------------------------------------------- |
+| `↑` `↓` / `k` `j`     | Highlight a session                             |
+| `enter`               | Switch to the highlighted session               |
+| `n`                   | Start a new session and switch to it            |
+| `m`                   | Merge the highlighted session into the current one (asks first) |
+| `r`                   | Rename the highlighted session                  |
+| `x`                   | Delete the highlighted session and its solves (asks first) |
+| `esc` / `s` / `q`     | Close the picker                                |
+
+A new session is named after today's date unless you type something else.
+
+Merging moves the highlighted session's solves into the current session and
+removes the emptied one. The two sets of solves are interleaved by the time
+they were done, so the averages follow the order you solved in.
+
+To split a session, select a solve and press `p` on the main screen. That
+solve and every newer one move to a new session, listed straight after the
+original, and the timer carries on in the new one. This is the way out of
+having forgotten to start a new session some solves ago.
+
+## Solves file
+
+The file is the same single-line JSON that csTimer's "Export to file"
+produces, so it can be imported into csTimer, and a csTimer export can be
+opened directly:
+
+```json
+{"session1":[[[0,12340],"R U R' U' ...","",1795412361]],"properties":{...}}
+```
+
+Each solve is `[[penalty, milliseconds], scramble, comment, unix time]`, where
+the penalty is `0`, `2000` for a +2 or `-1` for a DNF.
+
+Sessions are csTimer's own: `session1`, `session2` and so on, with their
+names and order in `properties.sessionData` and the current one in
+`properties.session`. They are kept the way csTimer keeps them, so its session
+manager shows the same list. A session you don't change is written back
+exactly as it was, as are csTimer's settings. Extra data csTimer attaches to
+a solve, such as multi-phase splits, is lost from a session once zvtimer
+rewrites it: by adding to it, editing it, merging into it or splitting it.
+
+## Holding space
+
+Terminals that implement the kitty keyboard protocol (kitty, Ghostty, WezTerm
+and others) report key releases, so the timer starts at the exact moment space
+comes up.
+
+Other terminals only report presses. There the hold is recognised from the
+keyboard's auto-repeat, and the release from the repeats stopping. The start
+is backdated to when they stopped, so it is accurate to within about half a
+repeat interval, typically 15–45 ms.
+
+## Code layout
+
+| Module        | Responsibility                                               |
+| ------------- | ------------------------------------------------------------ |
+| `solve.rs`    | `Solve`, `Penalty`, `Outcome`, merging by time, formatting   |
+| `stats.rs`    | Best, mean and rolling WCA averages                          |
+| `timer.rs`    | The timer state machine: idle, holding, ready, running       |
+| `input.rs`    | Turns raw key events into "held" and "released"              |
+| `scramble.rs` | The `Scrambler` trait, the 3x3x3 scrambler, background queue |
+| `storage.rs`  | The csTimer-format file and the sessions in it               |
+| `app.rs`      | Application state, key handling, prompts and the picker      |
+| `ui.rs`       | Drawing                                                      |
+| `terminal.rs` | Terminal setup and teardown                                  |
+
+Time is always passed into `app`, `timer` and `input` rather than read from
+the clock, so their behaviour is tested without sleeping. To add another
+puzzle, implement `Scrambler` and hand it to `ScrambleQueue::spawn`.
+
+```bash
+cargo test
+```

@@ -1,0 +1,836 @@
+//! Drawing. Everything here is a pure function of the app's state.
+
+use std::path::Path;
+use std::time::Instant;
+
+use chrono::{DateTime, Local};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Padding, Paragraph, Row, Table, Wrap};
+use tui_big_text::{BigText, PixelSize};
+
+use crate::app::{App, Confirm, NameFor, NamePrompt, Prompt};
+use crate::solve::{Outcome, format_ms};
+use crate::storage::SessionId;
+use crate::timer::TimerState;
+
+const SIDE_PANEL_WIDTH: u16 = 38;
+const RECORD_STYLE: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+const STATS_PANEL_HEIGHT: u16 = 7;
+const PICKER_WIDTH: u16 = 58;
+/// How much of a session's name fits in the title of the solve list.
+const TITLE_NAME_WIDTH: usize = 24;
+
+pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
+    let area = frame.area();
+
+    // Nothing but the clock while solving.
+    if app.timer.is_running() {
+        draw_clock(frame, app, now, area);
+        return;
+    }
+
+    let [scramble_area, body, footer] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let [clock_area, side] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(SIDE_PANEL_WIDTH)]).areas(body);
+    let [solves_area, stats_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(STATS_PANEL_HEIGHT)]).areas(side);
+
+    draw_scramble(frame, app, scramble_area);
+    let clock_block = Block::bordered();
+    draw_clock(frame, app, now, clock_block.inner(clock_area));
+    frame.render_widget(clock_block, clock_area);
+    draw_solves(frame, app, solves_area);
+    draw_stats(frame, app, stats_area);
+    draw_footer(frame, app, footer);
+    if let Some(highlighted) = app.picker {
+        // Over the clock, leaving the current session's solves in view, as
+        // long as there is room for it there.
+        let area = if clock_area.width >= PICKER_WIDTH {
+            clock_area
+        } else {
+            body
+        };
+        draw_picker(frame, app, highlighted, area);
+    }
+}
+
+fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
+    let scramble = match &app.scramble {
+        Some(scramble) => Line::from(scramble.as_str()).bold(),
+        None => Line::from("generating scramble…").dim(),
+    };
+    let block = Block::bordered().title(" Scramble · 3x3x3 ").title_bottom(
+        Line::from(format!(" {} ", display_path(app.file().path())))
+            .dim()
+            .right_aligned(),
+    );
+    let paragraph = Paragraph::new(scramble)
+        .centered()
+        .wrap(Wrap { trim: true })
+        .block(block);
+    frame.render_widget(paragraph, area);
+}
+
+/// The big time readout and the hint underneath it.
+fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
+    let (text, style, hint) = match app.timer.state() {
+        TimerState::Idle => {
+            let text = match app.solves.last() {
+                Some(solve) => solve.display(),
+                None => format_ms(0),
+            };
+            // Space does nothing while the keyboard is busy elsewhere.
+            let hint = if app.prompt.is_some() || app.picker.is_some() {
+                ""
+            } else {
+                "hold space, then release to start"
+            };
+            (text, Style::new(), hint)
+        }
+        TimerState::Holding { .. } => (format_ms(0), Style::new().fg(Color::Red), "keep holding…"),
+        TimerState::Ready => (
+            format_ms(0),
+            Style::new().fg(Color::Green),
+            "release to start",
+        ),
+        TimerState::Running { .. } => {
+            let elapsed = app.timer.elapsed(now).unwrap_or_default();
+            (
+                format_ms(elapsed.as_millis() as u64),
+                Style::new(),
+                "any key to stop",
+            )
+        }
+    };
+
+    let (time, time_height) = big_time(&text, style, area);
+    let [time_area, _, hint_area] = Layout::vertical([
+        Constraint::Length(time_height),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .flex(Flex::Center)
+    .areas(area);
+
+    match time {
+        Some(big) => frame.render_widget(big, time_area),
+        None => frame.render_widget(Line::from(text).style(style).bold().centered(), time_area),
+    }
+    frame.render_widget(Line::from(hint).dim().centered(), hint_area);
+}
+
+/// The time in the largest block lettering that fits `area`, and its height.
+/// `None` if the area is too small for any, in which case the caller falls
+/// back to a single line of ordinary text.
+fn big_time(text: &str, style: Style, area: Rect) -> (Option<BigText<'static>>, u16) {
+    // Glyphs are 8x8 pixels; these are the cells one glyph takes up.
+    let sizes = [(PixelSize::Full, 8, 8), (PixelSize::Quadrant, 4, 4)];
+    let glyphs = text.chars().count() as u16;
+    // Leave room for the hint underneath.
+    let available_height = area.height.saturating_sub(2);
+
+    for (pixel_size, glyph_width, glyph_height) in sizes {
+        if glyphs * glyph_width <= area.width && glyph_height <= available_height {
+            let big = BigText::builder()
+                .pixel_size(pixel_size)
+                .style(style)
+                .lines([Line::from(text.to_owned())])
+                .centered()
+                .build();
+            return (Some(big), glyph_height);
+        }
+    }
+    (None, 1)
+}
+
+/// The solve list, newest first, with the rolling averages as of each solve.
+/// Times and averages that set a new session record are highlighted.
+fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match app.current_session() {
+        Some(session) => format!(" Solves · {} ", truncate(&session.name, TITLE_NAME_WIDTH)),
+        None => " Solves ".to_owned(),
+    };
+    let block = Block::bordered().title(title);
+    let visible_rows = block.inner(area).height.saturating_sub(1) as usize;
+
+    // Row 0 is the newest solve. Scroll just far enough to keep the selected
+    // row in view.
+    let count = app.solves.len();
+    let selected_row = count.saturating_sub(app.selected + 1);
+    let first_row = (selected_row + 1).saturating_sub(visible_rows);
+
+    let average = |average: Option<Outcome>| average.map(|a| a.to_string()).unwrap_or_default();
+    let stats = &app.stats;
+    let rows = (first_row..count).take(visible_rows).map(|row| {
+        let index = count - 1 - row;
+        // Each cell's text, and whether it was a record.
+        let cells = [
+            ((index + 1).to_string(), false),
+            (app.solves[index].display(), stats.single_records[index]),
+            (average(stats.ao5[index]), stats.ao5_records[index]),
+            (average(stats.ao12[index]), stats.ao12_records[index]),
+        ];
+        let row_style = if index == app.selected {
+            Style::new().reversed()
+        } else {
+            Style::new()
+        };
+        Row::new(cells.map(|(text, is_record)| {
+            let style = if is_record {
+                RECORD_STYLE
+            } else {
+                Style::new()
+            };
+            Line::from(text).style(style).right_aligned()
+        }))
+        .style(row_style)
+    });
+
+    let header = ["#", "time", "ao5", "ao12"].map(|title| Line::from(title).right_aligned());
+    let widths = [
+        Constraint::Length(5),
+        Constraint::Length(9),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(Row::new(header).dim())
+        .block(block);
+    frame.render_widget(table, area);
+}
+
+fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
+    let stats = &app.stats;
+    let time = |ms: Option<u64>| ms.map(format_ms).unwrap_or_else(|| "–".to_owned());
+    let average = |average: Option<Outcome>| {
+        average
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "–".to_owned())
+    };
+
+    let solves = match stats.dnfs {
+        0 => stats.count.to_string(),
+        dnfs => format!("{} ({dnfs} DNF)", stats.count),
+    };
+    let row = |label: &'static str, value: String, best: Option<String>| {
+        let mut spans = vec![
+            Span::from(format!(" {label:<7}")).dim(),
+            Span::from(format!("{value:<10}")),
+        ];
+        if let Some(best) = best {
+            spans.push(Span::from("best ").dim());
+            spans.push(Span::from(best));
+        }
+        Line::from(spans)
+    };
+
+    let lines = vec![
+        row("solves", solves, None),
+        row("best", time(stats.best), None),
+        row("mean", time(stats.mean), None),
+        row(
+            "ao5",
+            average(stats.current_ao5()),
+            Some(average(stats.best_ao5())),
+        ),
+        row(
+            "ao12",
+            average(stats.current_ao12()),
+            Some(average(stats.best_ao12())),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Stats ")),
+        area,
+    );
+}
+
+/// The session picker: every session in the file, drawn over the middle of
+/// `area`.
+fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
+    // A row for each session, one for the column headings, and the border.
+    let rows = u16::try_from(app.sessions.len()).unwrap_or(u16::MAX);
+    let area = area.centered(
+        Constraint::Length(PICKER_WIDTH),
+        Constraint::Length(rows.saturating_add(3)),
+    );
+    let block = Block::bordered()
+        .title(" Sessions ")
+        .padding(Padding::horizontal(1));
+    let visible_rows = block.inner(area).height.saturating_sub(1) as usize;
+
+    // Scroll just far enough to keep the highlighted row in view.
+    let first_row = (highlighted + 1).saturating_sub(visible_rows);
+    let rows = app
+        .sessions
+        .iter()
+        .enumerate()
+        .skip(first_row)
+        .take(visible_rows)
+        .map(|(index, session)| {
+            let current = if session.is_current { "●" } else { "" };
+            let last_solve = match session.last_solve {
+                Some(time) => format_date(time),
+                None => "–".to_owned(),
+            };
+            let style = if index == highlighted {
+                Style::new().reversed()
+            } else {
+                Style::new()
+            };
+            Row::new([
+                Line::from(current),
+                Line::from(session.name.as_str()),
+                Line::from(session.solves.to_string()).right_aligned(),
+                Line::from(last_solve).right_aligned(),
+            ])
+            .style(style)
+        });
+
+    let header = [
+        Line::from(""),
+        Line::from("session"),
+        Line::from("solves").right_aligned(),
+        Line::from("last solve").right_aligned(),
+    ];
+    let widths = [
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(6),
+        Constraint::Length(11),
+    ];
+    let table = Table::new(rows, widths)
+        .header(Row::new(header).dim())
+        .block(block);
+    frame.render_widget(Clear, area);
+    frame.render_widget(table, area);
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let line = match (&app.prompt, &app.error) {
+        (Some(Prompt::Name(name)), _) => return draw_name_prompt(frame, app, name, area),
+        (Some(Prompt::Confirm(action)), _) => Line::from(question(app, *action)).yellow(),
+        (None, Some(error)) => Line::from(format!(" {error}")).red(),
+        (None, None) if app.picker.is_some() => Line::from(
+            " ↑↓ select · enter switch · n new · m merge into current · r rename · x delete · esc close",
+        )
+        .dim(),
+        (None, None) => Line::from(
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next scramble · p split · s sessions · q quit",
+        )
+        .dim(),
+    };
+    frame.render_widget(line, area);
+}
+
+/// What is asked before doing something that can't be undone.
+fn question(app: &App, action: Confirm) -> String {
+    let (question, verb) = match action {
+        Confirm::DeleteSolve => {
+            let solve = app
+                .selected_solve()
+                .map(|solve| solve.display())
+                .unwrap_or_default();
+            (
+                format!("Delete solve {} ({solve})?", app.selected + 1),
+                "delete",
+            )
+        }
+        Confirm::DeleteSession(id) => {
+            let (name, solves) = describe_session(app, id);
+            (
+                format!("Delete session \"{name}\" and its {solves}?"),
+                "delete",
+            )
+        }
+        Confirm::MergeSession(id) => {
+            let (name, solves) = describe_session(app, id);
+            let current = app
+                .current_session()
+                .map(|session| session.name.as_str())
+                .unwrap_or_default();
+            (
+                format!("Merge \"{name}\" ({solves}) into \"{current}\"?"),
+                "merge",
+            )
+        }
+    };
+    format!(" {question} y to {verb}, any other key to cancel")
+}
+
+/// A session's name, and how many solves it has in words.
+fn describe_session(app: &App, id: SessionId) -> (&str, String) {
+    let Some(session) = app.session(id) else {
+        return ("", "0 solves".to_owned());
+    };
+    let solves = match session.solves {
+        1 => "1 solve".to_owned(),
+        solves => format!("{solves} solves"),
+    };
+    (&session.name, solves)
+}
+
+/// A session name being typed, with the cursor after it. Until something is
+/// typed, the name that enter will give is shown in its place.
+fn draw_name_prompt(frame: &mut Frame, app: &App, name: &NamePrompt, area: Rect) {
+    let label = match name.purpose {
+        NameFor::NewSession => " New session name: ".to_owned(),
+        NameFor::Split => {
+            let (first, last) = (app.selected + 1, app.solves.len());
+            let solves = if first == last {
+                format!("solve {first}")
+            } else {
+                format!("solves {first}–{last}")
+            };
+            format!(" Move {solves} to a new session named: ")
+        }
+        NameFor::Rename(id) => format!(" Rename \"{}\" to: ", describe_session(app, id).0),
+    };
+    let label = Span::from(label).yellow();
+    let typed = Span::from(name.input.as_str()).bold();
+    let cursor = area
+        .x
+        .saturating_add((label.width() + typed.width()) as u16);
+
+    let mut spans = vec![label, typed];
+    if name.input.is_empty() {
+        spans.push(Span::from(name.default.as_str()).dim());
+    }
+    spans.push(Span::from("   enter to accept · esc to cancel").dim());
+    frame.render_widget(Line::from(spans), area);
+    if cursor < area.right() && area.height > 0 {
+        frame.set_cursor_position((cursor, area.y));
+    }
+}
+
+/// The local date of a Unix time, as in `8 Dec 2026`.
+fn format_date(timestamp: i64) -> String {
+    match DateTime::from_timestamp(timestamp, 0) {
+        Some(time) => time.with_timezone(&Local).format("%-d %b %Y").to_string(),
+        None => "–".to_owned(),
+    }
+}
+
+/// `text` cut down to `width` characters, the last of them an ellipsis if
+/// anything was cut.
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(width.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// The path with the home directory shortened to `~`.
+fn display_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scramble::{ScrambleQueue, Scrambler};
+    use crate::solve::{Penalty, Solve};
+    use crate::storage::SolveFile;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Cell;
+    use ratatui::layout::Position;
+    use std::time::Duration;
+
+    struct Fixed;
+
+    impl Scrambler for Fixed {
+        fn next_scramble(&mut self) -> String {
+            "R U R' U' F2 D".to_owned()
+        }
+    }
+
+    fn app_with(solves: Vec<Solve>) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _) = SolveFile::open(dir.path().join("solves.txt")).unwrap();
+        (app_on(file, solves), dir)
+    }
+
+    /// An app opened on a solves file with these contents.
+    fn app_with_file(contents: &str) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("solves.txt");
+        std::fs::write(&path, contents).unwrap();
+        let (file, solves) = SolveFile::open(path).unwrap();
+        (app_on(file, solves), dir)
+    }
+
+    fn app_on(file: SolveFile, solves: Vec<Solve>) -> App {
+        let scrambles = ScrambleQueue::spawn(|| Fixed);
+        let mut app = App::new(file, solves, scrambles, Duration::from_millis(300), true);
+        while app.scramble.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+            app.tick(Instant::now());
+        }
+        app
+    }
+
+    /// A session called "morning" with three solves and one called "evening"
+    /// with one, the first of them current.
+    const TWO_SESSIONS: &str = concat!(
+        r#"{"session1":[[[0,10000],"A","",1796000000],[[0,11000],"A","",1796000100],"#,
+        r#"[[0,12000],"A","",1796000200]],"#,
+        r#""session2":[[[0,20000],"B","",1796300000]],"#,
+        r#""properties":{"sessionN":2,"sessionData":"{"#,
+        r#"\"1\":{\"name\":\"morning\",\"opt\":{},\"rank\":1},"#,
+        r#"\"2\":{\"name\":\"evening\",\"opt\":{},\"rank\":2}}"}}"#,
+    );
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            app.handle_event(Event::Key(key), Instant::now());
+        }
+    }
+
+    fn solve(time_ms: u64, penalty: Penalty) -> Solve {
+        Solve {
+            time_ms,
+            penalty,
+            scramble: "R U".to_owned(),
+            comment: String::new(),
+            timestamp: 0,
+        }
+    }
+
+    /// Renders the app and returns each line of the screen as text, keeping
+    /// only the cells `keep` accepts. Runs of spaces are collapsed so
+    /// assertions don't depend on exact column widths.
+    fn render_cells(
+        app: &App,
+        width: u16,
+        height: u16,
+        keep: impl Fn(&Cell) -> bool,
+    ) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, Instant::now()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let line: String = (0..width)
+                    .map(|x| &buffer[(x, y)])
+                    .filter(|cell| keep(cell))
+                    .map(Cell::symbol)
+                    .collect();
+                line.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    }
+
+    /// The whole screen as text.
+    fn render(app: &App, width: u16, height: u16) -> String {
+        render_cells(app, width, height, |_| true).join("\n")
+    }
+
+    /// The text drawn in the record highlight, one entry per line that has any.
+    fn highlighted(app: &App, width: u16, height: u16) -> Vec<String> {
+        let is_highlighted = |cell: &Cell| cell.fg == Color::Green;
+        let mut lines = render_cells(app, width, height, is_highlighted);
+        lines.retain(|line| !line.is_empty());
+        lines
+    }
+
+    #[test]
+    fn shows_the_scramble_solves_and_stats() {
+        let solves = vec![
+            solve(61_230, Penalty::None),
+            solve(10_000, Penalty::PlusTwo),
+            solve(20_000, Penalty::Dnf),
+            solve(30_000, Penalty::None),
+            solve(40_000, Penalty::None),
+        ];
+        let (app, _dir) = app_with(solves);
+
+        let screen = render(&app, 100, 30);
+
+        assert!(screen.contains("R U R' U' F2 D"), "{screen}");
+        assert!(
+            screen.contains("hold space, then release to start"),
+            "{screen}"
+        );
+        // Number, time, then the ao5 as of that solve.
+        assert!(screen.contains("│ 5 40.00 43.74 │"), "{screen}");
+        assert!(screen.contains("│ 3 DNF │"), "{screen}");
+        assert!(screen.contains("│ 2 12.00+ │"), "{screen}");
+        assert!(screen.contains("│ 1 1:01.23 │"), "{screen}");
+        assert!(screen.contains("solves 5 (1 DNF)"), "{screen}");
+        assert!(screen.contains("best 12.00"), "{screen}");
+        assert!(screen.contains("mean 35.81"), "{screen}");
+        assert!(screen.contains("ao5 43.74 best 43.74"), "{screen}");
+        assert!(screen.contains("ao12 – best –"), "{screen}");
+    }
+
+    #[test]
+    fn highlights_times_and_averages_that_were_records() {
+        let times = [
+            30_000, 30_000, 30_000, 30_000, 30_000, 20_000, 20_000, 40_000,
+        ];
+        let solves = times.map(|ms| solve(ms, Penalty::None)).to_vec();
+        let (app, _dir) = app_with(solves);
+
+        // Newest first. Solve 8 sets no records. Solve 7 only ties the best
+        // single but brings the ao5 down to 26.67. Solve 6 is the first time
+        // to beat 30.00.
+        assert_eq!(highlighted(&app, 100, 30), ["26.67", "20.00"]);
+    }
+
+    #[test]
+    fn nothing_is_highlighted_without_records() {
+        let solves = vec![solve(30_000, Penalty::None); 6];
+        let (app, _dir) = app_with(solves);
+
+        assert_eq!(highlighted(&app, 100, 30), Vec::<String>::new());
+    }
+
+    #[test]
+    fn scrolls_to_keep_the_selected_solve_visible() {
+        let solves = (1..=50).map(|n| solve(n * 1000, Penalty::None)).collect();
+        let (mut app, _dir) = app_with(solves);
+
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains("│ 50 50.00"), "{screen}");
+        assert!(!screen.contains("│ 1 1.00"), "{screen}");
+
+        app.selected = 0;
+        let screen = render(&app, 100, 20);
+        assert!(screen.contains("│ 1 1.00"), "{screen}");
+        assert!(!screen.contains("│ 50 50.00"), "{screen}");
+    }
+
+    #[test]
+    fn asks_before_deleting() {
+        let (mut app, _dir) = app_with(vec![solve(12_340, Penalty::None)]);
+        app.prompt = Some(Prompt::Confirm(Confirm::DeleteSolve));
+
+        let screen = render(&app, 100, 20);
+
+        assert!(screen.contains("Delete solve 1 (12.34)?"), "{screen}");
+    }
+
+    #[test]
+    fn names_the_current_session_above_its_solves() {
+        let (app, _dir) = app_with_file(TWO_SESSIONS);
+        assert!(render(&app, 100, 30).contains("┌ Solves · morning ─"));
+
+        let (mut app, _dir) = app_with(vec![]);
+        press(&mut app, "sr");
+        press(&mut app, " and a name that goes on and\n");
+        let screen = render(&app, 100, 30);
+        assert!(
+            screen.contains("┌ Solves · zvtimer and a name that… ─"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_picker_lists_every_session() {
+        let (mut app, _dir) = app_with_file(TWO_SESSIONS);
+        assert!(!render(&app, 100, 30).contains("Sessions"));
+
+        press(&mut app, "sj");
+        let screen = render(&app, 100, 30);
+
+        assert!(screen.contains("┌ Sessions ─"), "{screen}");
+        assert!(screen.contains("session solves last solve"), "{screen}");
+        let morning = format!("│ ● morning 3 {} │", format_date(1_796_000_200));
+        let evening = format!("│ evening 1 {} │", format_date(1_796_300_000));
+        assert!(screen.contains(&morning), "{screen}");
+        assert!(screen.contains(&evening), "{screen}");
+        assert!(
+            screen.contains("enter switch · n new · m merge"),
+            "{screen}"
+        );
+
+        // The highlight is on the second session, not the current one.
+        let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
+        let highlighted = render_cells(&app, 100, 30, reversed).join("\n");
+        assert!(highlighted.contains("evening"), "{highlighted}");
+        assert!(!highlighted.contains("morning"), "{highlighted}");
+    }
+
+    #[test]
+    fn a_session_without_solves_has_no_last_solve() {
+        let (mut app, _dir) = app_with(vec![]);
+        press(&mut app, "s");
+
+        let screen = render(&app, 100, 30);
+
+        assert!(screen.contains("│ ● zvtimer 0 – │"), "{screen}");
+    }
+
+    #[test]
+    fn the_picker_scrolls_to_keep_the_highlight_visible() {
+        let mut file = serde_json::Map::new();
+        for id in 1..=30 {
+            file.insert(format!("session{id}"), serde_json::json!([]));
+        }
+        file.insert(
+            "properties".to_owned(),
+            serde_json::json!({ "sessionN": 30 }),
+        );
+        let (mut app, _dir) = app_with_file(&serde_json::Value::Object(file).to_string());
+        press(&mut app, "s");
+
+        let screen = render(&app, 100, 16);
+        assert!(screen.contains("│ ● zvtimer 0 – │"), "{screen}");
+        assert!(!screen.contains("│ 30 0 – │"), "{screen}");
+
+        press(&mut app, &"j".repeat(29));
+        let screen = render(&app, 100, 16);
+        assert!(screen.contains("│ 30 0 – │"), "{screen}");
+        assert!(!screen.contains("│ ● zvtimer 0 – │"), "{screen}");
+    }
+
+    #[test]
+    fn asks_before_merging_or_deleting_a_session() {
+        let (mut app, _dir) = app_with_file(TWO_SESSIONS);
+
+        press(&mut app, "sjm");
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains("Merge \"evening\" (1 solve) into \"morning\"? y to merge"),
+            "{screen}"
+        );
+
+        press(&mut app, "nkx");
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains("Delete session \"morning\" and its 3 solves? y to delete"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn asks_for_a_name_showing_the_one_enter_will_give() {
+        let (mut app, _dir) = app_with_file(TWO_SESSIONS);
+
+        press(&mut app, "sn");
+        let Some(Prompt::Name(name)) = &app.prompt else {
+            panic!("expected a name prompt");
+        };
+        let today = name.default.clone();
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains(&format!("New session name: {today} enter to accept")),
+            "{screen}"
+        );
+
+        press(&mut app, "3x3");
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains("New session name: 3x3 enter to accept"),
+            "{screen}"
+        );
+        assert!(!screen.contains(&today), "{screen}");
+    }
+
+    #[test]
+    fn puts_the_cursor_after_the_name_being_typed() {
+        let (mut app, _dir) = app_with(vec![]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut cursor_after_drawing = |app: &App| {
+            terminal
+                .draw(|frame| draw(frame, app, Instant::now()))
+                .unwrap();
+            terminal.get_cursor_position().unwrap()
+        };
+
+        press(&mut app, "sn");
+        let label = " New session name: ".len() as u16;
+        assert_eq!(cursor_after_drawing(&app), Position::new(label, 19));
+
+        press(&mut app, "abc");
+        assert_eq!(cursor_after_drawing(&app), Position::new(label + 3, 19));
+    }
+
+    #[test]
+    fn says_which_solves_a_split_will_move() {
+        let solves = vec![solve(10_000, Penalty::None); 5];
+        let (mut app, _dir) = app_with(solves);
+
+        press(&mut app, "jjp");
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains("Move solves 3–5 to a new session named:"),
+            "{screen}"
+        );
+
+        press(&mut app, "\n");
+        press(&mut app, "p");
+        let screen = render(&app, 100, 20);
+        assert!(
+            screen.contains("Move solve 3 to a new session named:"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn renaming_starts_from_the_name_a_session_has() {
+        let (mut app, _dir) = app_with_file(TWO_SESSIONS);
+
+        press(&mut app, "sjr");
+        let screen = render(&app, 100, 20);
+
+        assert!(
+            screen.contains("Rename \"evening\" to: evening enter to accept"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn shows_what_went_wrong_in_the_picker() {
+        let (mut app, _dir) = app_with(vec![]);
+
+        press(&mut app, "sx");
+        let screen = render(&app, 100, 20);
+
+        assert!(
+            screen.contains("The only session can't be deleted"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn survives_tiny_and_empty_screens() {
+        let sizes = [(0, 0), (1, 1), (10, 3), (40, 8), (200, 60)];
+        let (mut app, _dir) = app_with(vec![solve(12_340, Penalty::None)]);
+        for (width, height) in sizes {
+            render(&app, width, height);
+        }
+
+        // With the picker open, and then a name being typed in it.
+        for keys in ["s", "n"] {
+            press(&mut app, keys);
+            for (width, height) in sizes {
+                render(&app, width, height);
+            }
+        }
+    }
+}
