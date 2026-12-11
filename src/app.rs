@@ -1735,7 +1735,12 @@ mod tests {
         let comments: Vec<String> = h.saved().into_iter().map(|s| s.comment).collect();
         assert_eq!(comments, ["", "OLL 27", "OLL 26", "OLL 26"]);
         assert_eq!(h.app.solve_cases, [None, Some(27), Some(26), Some(26)]);
-        let stats_of = |solves, mean, best| oll::CaseStats { solves, mean, best };
+        let stats_of = |solves, mean, best| oll::CaseStats {
+            solves,
+            dnfs: 0,
+            mean,
+            best,
+        };
         assert_eq!(h.app.oll_stats[26], stats_of(1, Some(2000), Some(2000)));
         assert_eq!(h.app.oll_stats[25], stats_of(2, Some(4000), Some(3000)));
         assert_eq!(h.app.oll_stats[0], oll::CaseStats::default());

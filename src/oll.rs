@@ -82,6 +82,8 @@ const TAG: &str = "OLL ";
 pub struct CaseStats {
     /// How many solves of the case there have been, DNFs included.
     pub solves: usize,
+    /// How many of those were DNFs.
+    pub dnfs: usize,
     /// The mean of the case's recent solves, if there are any to go on.
     pub mean: Option<u64>,
     /// The fastest solve of the case there has been.
@@ -136,6 +138,7 @@ pub fn stats(results: impl IntoIterator<Item = (u8, Outcome)>) -> Stats {
             .min();
         CaseStats {
             solves: outcomes.len(),
+            dnfs: outcomes.iter().filter(|&&o| o == Outcome::Dnf).count(),
             mean,
             best,
         }
@@ -441,13 +444,18 @@ mod tests {
         // The first solve of case 1 is too old to count towards its mean,
         // though it is still one of its solves. The DNFs count as 9.00, the
         // slowest time there has been.
-        let stats_of = |solves, mean, best| CaseStats { solves, mean, best };
+        let stats_of = |solves, dnfs, mean, best| CaseStats {
+            solves,
+            dnfs,
+            mean,
+            best,
+        };
         assert_eq!(
             stats[0],
-            stats_of(13, Some((11 * 2000 + 4000) / 12), Some(2000))
+            stats_of(13, 0, Some((11 * 2000 + 4000) / 12), Some(2000))
         );
-        assert_eq!(stats[1], stats_of(2, Some(6000), Some(3000)));
-        assert_eq!(stats[2], stats_of(1, Some(9000), None));
+        assert_eq!(stats[1], stats_of(2, 1, Some(6000), Some(3000)));
+        assert_eq!(stats[2], stats_of(1, 1, Some(9000), None));
         assert_eq!(stats[3..], [CaseStats::default(); COUNT - 3]);
     }
 

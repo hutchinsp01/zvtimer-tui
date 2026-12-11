@@ -28,6 +28,17 @@ const SCRAMBLE_MENU_WIDTH: u16 = 76;
 const SCRAMBLE_MENU_HEIGHT: u16 = 21;
 /// The width of the side of the OLL tab that shows the highlighted case.
 const OLL_CASE_WIDTH: u16 = 22;
+/// The clock is left at least this much height by the panel of cases under
+/// it: enough for its largest lettering.
+const CLOCK_MIN_HEIGHT: u16 = 12;
+/// The most rows of cases shown under the clock before they are put in
+/// more columns.
+const CASES_MAX_ROWS: usize = 15;
+/// The width of a column of cases: its number, solves, DNFs, best and mean,
+/// and the gap before the next column.
+const CASE_COLUMN_WIDTH: u16 = 26;
+/// How much of a case's name is shown when there is only one column.
+const CASE_NAME_WIDTH: usize = 20;
 
 pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     let area = frame.area();
@@ -44,8 +55,15 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
         Constraint::Length(1),
     ])
     .areas(area);
-    let [clock_area, side] =
+    let [main, side] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(SIDE_PANEL_WIDTH)]).areas(body);
+    // The cases being practised go under the clock, if there are any and
+    // there is room.
+    let cases = shown_cases(app);
+    let cases_layout = CasesLayout::fit(cases.len(), main);
+    let cases_height = cases_layout.map_or(0, |layout| layout.rows as u16 + 3);
+    let [clock_area, cases_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(cases_height)]).areas(main);
     let [solves_area, stats_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(STATS_PANEL_HEIGHT)]).areas(side);
 
@@ -53,14 +71,17 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     let clock_block = Block::bordered();
     draw_clock(frame, app, now, clock_block.inner(clock_area));
     frame.render_widget(clock_block, clock_area);
+    if let Some(layout) = cases_layout {
+        draw_cases(frame, app, &cases, layout, cases_area);
+    }
     draw_solves(frame, app, solves_area);
     draw_stats(frame, app, stats_area);
     draw_footer(frame, app, footer);
     if let Some(highlighted) = app.picker {
         // Over the clock, leaving the current session's solves in view, as
         // long as there is room for it there.
-        let area = if clock_area.width >= PICKER_WIDTH {
-            clock_area
+        let area = if main.width >= PICKER_WIDTH {
+            main
         } else {
             body
         };
@@ -347,6 +368,100 @@ fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
         .block(block);
     frame.render_widget(Clear, area);
     frame.render_widget(table, area);
+}
+
+/// The OLL cases worth showing stats for, as indexes into `oll::cases()`:
+/// those the session's scrambles are for, and any others it has solves of.
+fn shown_cases(app: &App) -> Vec<usize> {
+    let choice = &app.scramble_choice;
+    let chosen =
+        |number: u8| choice.kind == ScrambleType::Oll && choice.oll_cases.contains(&number);
+    oll::cases()
+        .iter()
+        .enumerate()
+        .filter(|&(index, case)| app.oll_stats[index].solves > 0 || chosen(case.number))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// How the panel of cases is laid out: in columns, filled one after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CasesLayout {
+    columns: usize,
+    rows: usize,
+}
+
+impl CasesLayout {
+    /// The layout for this many cases under a clock that has `area` to
+    /// share with them: as few columns as keep the rows within what there
+    /// is room for. `None` if there are no cases or no room.
+    fn fit(cases: usize, area: Rect) -> Option<Self> {
+        let room = area.height.saturating_sub(CLOCK_MIN_HEIGHT + 3) as usize;
+        let max_rows = room.min(CASES_MAX_ROWS);
+        if cases == 0 || max_rows == 0 {
+            return None;
+        }
+        let max_columns = (area.width.saturating_sub(4) / CASE_COLUMN_WIDTH).max(1) as usize;
+        let columns = cases.div_ceil(max_rows).min(max_columns);
+        let rows = cases.div_ceil(columns).min(max_rows);
+        Some(Self { columns, rows })
+    }
+}
+
+/// How the solves of each case in `cases` have gone in this session: how
+/// many, how many of them DNFs, the best and the mean of the recent ones.
+fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout, area: Rect) {
+    let fit = layout.columns * layout.rows;
+    let note = if fit < cases.len() {
+        format!(" {fit} of {} cases ", cases.len())
+    } else {
+        String::new()
+    };
+    let block = Block::bordered()
+        .title(" OLL cases ")
+        .title_bottom(Line::from(note).dim().right_aligned())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // With one column there is room to say what each case is called.
+    let name_width = if layout.columns == 1 {
+        CASE_NAME_WIDTH
+    } else {
+        0
+    };
+    let entry = |number: &str, name: &str, solves: &str, dnfs: &str, best: &str, mean: &str| {
+        let name = match name_width {
+            0 => String::new(),
+            width => format!(" {:<width$}", truncate(name, width)),
+        };
+        format!("{number:>2}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6}")
+    };
+    let count = |count: usize| match count {
+        0 => String::new(),
+        count => count.to_string(),
+    };
+    let time = |ms: Option<u64>| ms.map(format_ms).unwrap_or_default();
+
+    let width = CASE_COLUMN_WIDTH + name_width as u16;
+    let columns = Layout::horizontal(vec![Constraint::Length(width); layout.columns]).split(inner);
+    for (column, &column_area) in cases.chunks(layout.rows).zip(columns.iter()) {
+        let header = Line::from(entry("#", "case", "n", "dnf", "best", "mean")).dim();
+        let rows = column.iter().map(|&index| {
+            let stats = app.oll_stats[index];
+            let case = &oll::cases()[index];
+            Line::from(entry(
+                &case.number.to_string(),
+                case.shape,
+                &count(stats.solves),
+                &count(stats.dnfs),
+                &time(stats.best),
+                &time(stats.mean),
+            ))
+        });
+        let lines: Vec<Line> = std::iter::once(header).chain(rows).collect();
+        frame.render_widget(Paragraph::new(lines), column_area);
+    }
 }
 
 /// The menu for choosing what scrambles are of, drawn over the middle of
@@ -1113,6 +1228,78 @@ mod tests {
         press(&mut app, "5");
         let screen = render(&app, 100, 30);
         assert!(screen.contains("5 Square 1 4.50 4.50"), "{screen}");
+    }
+
+    #[test]
+    fn the_cases_being_practised_are_listed_under_the_clock() {
+        let of_case = |time_ms, penalty, case: &str| Solve {
+            comment: case.to_owned(),
+            ..solve(time_ms, penalty)
+        };
+        let solves = vec![
+            solve(61_230, Penalty::None),
+            of_case(2_000, Penalty::None, "OLL 27"),
+            of_case(3_000, Penalty::None, "OLL 27"),
+            of_case(9_000, Penalty::Dnf, "OLL 27"),
+            of_case(4_500, Penalty::None, "OLL 5"),
+        ];
+        let (mut app, _dir) = app_with(solves);
+
+        // Solves, DNFs, best and mean, the DNF counting as the slowest time.
+        let screen = render(&app, 100, 34);
+        assert!(screen.contains("┌ OLL cases ─"), "{screen}");
+        assert!(screen.contains("│ # case n dnf best mean │"), "{screen}");
+        assert!(screen.contains("│ 5 Square 1 4.50 4.50 │"), "{screen}");
+        assert!(
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 3.16 │"),
+            "{screen}"
+        );
+        assert!(screen.contains("hold space"), "{screen}");
+
+        // A case chosen for the session is listed before it has a solve.
+        press(&mut app, "tl26 \n");
+        let screen = render(&app, 100, 34);
+        assert!(screen.contains("│ 26 Cross: Antisune │"), "{screen}");
+        assert!(
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 3.16 │"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn there_is_no_list_of_cases_without_any_or_without_room() {
+        let (app, _dir) = app_with(vec![solve(12_340, Penalty::None)]);
+        assert!(!render(&app, 100, 40).contains("OLL cases"));
+
+        let of_sune = Solve {
+            comment: "OLL 27".to_owned(),
+            ..solve(2_000, Penalty::None)
+        };
+        let (app, _dir) = app_with(vec![of_sune]);
+        assert!(render(&app, 100, 40).contains("OLL cases"));
+        assert!(!render(&app, 100, 20).contains("OLL cases"));
+    }
+
+    #[test]
+    fn many_cases_go_in_columns() {
+        let (mut app, _dir) = app_with(vec![]);
+        // Every case chosen.
+        press(&mut app, "tla\n");
+
+        // Room for two columns of fifteen, then for all 57 in four.
+        let screen = render(&app, 100, 40);
+        assert!(
+            screen.contains("│ # n dnf best mean # n dnf best mean │"),
+            "{screen}"
+        );
+        assert!(screen.contains("│ 1 16 │"), "{screen}");
+        assert!(screen.contains("│ 15 30 │"), "{screen}");
+        assert!(screen.contains("30 of 57 cases"), "{screen}");
+
+        let screen = render(&app, 150, 40);
+        assert!(screen.contains("│ 1 16 31 46 │"), "{screen}");
+        assert!(screen.contains("│ 12 27 42 57 │"), "{screen}");
+        assert!(!screen.contains("of 57 cases"), "{screen}");
     }
 
     #[test]

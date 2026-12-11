@@ -107,6 +107,11 @@ is enough to have finished the OLL.
 Beside each case are how many solves of it there are in the session, their
 mean and the best of them.
 
+The same stats, and the number of DNFs, are shown under the clock on the main
+screen while there is anything to show: for the cases the session's scrambles
+are for, and any others it has solves of. Many cases are put in columns, as
+many as fit.
+
 A solve of a case is recorded with the case in its comment, as `OLL 27`, and
 the solve list gains a column for it. The case is worked out from the
 scramble, so the same goes for an OLL scramble that came from elsewhere, and
