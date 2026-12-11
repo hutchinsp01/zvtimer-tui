@@ -73,8 +73,17 @@ having forgotten to start a new session some solves ago.
 and an algorithm that solves it. Choose one or more and the scrambles change
 to ones that leave the first two layers solved and the last layer in one of
 the chosen cases, picked at random each time, turned any way round and with
-its pieces permuted at random. The scramble is found by the same solver as a
-full one, so it doesn't give the algorithm away.
+its pieces permuted at random.
+
+The scramble is found by the same solver as a full one, so it is nothing like
+an algorithm for the case done backwards and doesn't give away how to solve
+it. It is the shortest of the scrambles to several such states: typically 15
+to 17 moves, where a full scramble is about 20. Never fewer than 14, since a
+scramble much shorter than that starts to be an algorithm.
+
+Where the last layer's pieces are makes no difference to which case a
+scramble gives, so the cube doesn't have to be solved before the next one: it
+is enough to have finished the OLL.
 
 | Key                   | Action                                          |
 | --------------------- | ----------------------------------------------- |
@@ -84,6 +93,17 @@ full one, so it doesn't give the algorithm away.
 | `a` / `c`             | Choose every case / none                        |
 | `enter` / `o`         | Use the chosen cases                            |
 | `esc` / `q`           | Close the list, leaving things as they were     |
+
+A solve of a case is recorded with the case in its comment, as `OLL 27`, and
+the solve list gains a column for it. The case is worked out from the
+scramble, so the same goes for an OLL scramble that came from elsewhere.
+
+The cases you are slower at come up more often. Each case has a mean, shown
+in the list, over its last 12 solves in the current session, a DNF counting as
+the slowest time any case has had. A case's chance goes with the square of
+how its mean compares with the fastest chosen case's: half as slow again
+comes up a little over twice as often, and three times as slow or worse nine
+times as often. A case with no solves yet is treated as the slowest.
 
 With no cases chosen, scrambles are of the whole cube again. The choice lasts
 until the timer is closed. Solves go to the current session whatever they

@@ -22,10 +22,11 @@ pub enum ScrambleKind {
     /// The whole cube, from a random state.
     #[default]
     Random,
-    /// Only the last layer's orientation: one of the OLL cases with these
-    /// numbers, picked at random each time. With no numbers this is the
-    /// same as `Random`.
-    Oll(Vec<u8>),
+    /// Only the last layer's orientation: one of these OLL cases, picked at
+    /// random each time. Each is a case's number and its weight: a case
+    /// comes up in proportion to its share of the weights. With no cases
+    /// this is the same as `Random`.
+    Oll(Vec<(u8, u32)>),
 }
 
 /// Produces scrambles for one puzzle.
@@ -40,7 +41,8 @@ pub trait Scrambler {
 /// 3x3x3 scrambles generated the way the WCA requires: pick a cube state
 /// uniformly at random from all 43 quintillion, then find a short move
 /// sequence that reaches it. Scrambles for a case are made the same way,
-/// from a state picked at random among those that have the case.
+/// from states picked at random among those that have the case, keeping
+/// the shortest scramble of several.
 pub struct Cube333 {
     table: DataTable,
     kind: ScrambleKind,
@@ -56,6 +58,18 @@ impl Cube333 {
     /// to solve.
     const MIN_MOVES: usize = 2;
 
+    /// How many states with a case are tried for a short scramble to it.
+    /// More find shorter ones, but each takes a millisecond or so.
+    const OLL_TRIES: usize = 64;
+
+    /// A scramble for a case is never shorter than this. One that was
+    /// would be an algorithm for the case done backwards, or near enough,
+    /// and would give away how to solve it.
+    const OLL_MIN_MOVES: usize = 14;
+
+    /// A scramble for a case this short is not worth trying to better.
+    const OLL_GOOD_MOVES: usize = 15;
+
     /// Builds the solver's lookup tables, which takes a moment.
     pub fn new() -> Self {
         Self {
@@ -64,36 +78,68 @@ impl Cube333 {
         }
     }
 
-    /// A state to scramble to.
-    fn random_state(&self) -> CubieCube {
-        let ScrambleKind::Oll(numbers) = &self.kind else {
-            return generate_random_state();
+    /// The case to scramble to, if scrambles are for OLL cases: one of them
+    /// picked at random, by weight.
+    fn pick_case(&self) -> Option<&'static OllCase> {
+        let ScrambleKind::Oll(cases) = &self.kind else {
+            return None;
         };
-        let case = numbers
-            .choose(&mut rand::rng())
-            .and_then(|&number| oll::case(number));
-        match case {
-            Some(case) => oll_state(case),
-            None => generate_random_state(),
+        let &(number, _) = cases
+            .choose_weighted(&mut rand::rng(), |&(_, weight)| weight)
+            .ok()?;
+        oll::case(number)
+    }
+
+    /// The moves that take a solved cube to `state`, if the solver finds
+    /// any within its bound.
+    fn scramble_to(&self, state: CubieCube) -> Option<Vec<Move>> {
+        let mut solver = Solver::new(&self.table, Self::SEARCH_BOUND, None);
+        // The scramble is the inverse of the solver's solution. The solver
+        // tries shorter solutions first, so a state that is one move from
+        // solved always comes back as a one-move scramble.
+        scramble_from_state(state, &mut solver).ok()
+    }
+
+    /// A scramble to a state with this case. The solver's first answer for
+    /// a state is around 20 moves but now and then far fewer, so the
+    /// shortest for several states is a good deal shorter than for one.
+    fn oll_scramble(&self, case: &OllCase) -> Vec<Move> {
+        let mut shortest: Option<Vec<Move>> = None;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if let Some(moves) = self.scramble_to(oll_state(case))
+                && moves.len() >= Self::OLL_MIN_MOVES
+                && shortest
+                    .as_ref()
+                    .is_none_or(|best| moves.len() < best.len())
+            {
+                shortest = Some(moves);
+            }
+            // Carry on past the usual number of tries if none has done.
+            if let Some(moves) = &shortest
+                && (moves.len() <= Self::OLL_GOOD_MOVES || tries >= Self::OLL_TRIES)
+            {
+                return shortest.unwrap_or_default();
+            }
         }
     }
 }
 
 impl Scrambler for Cube333 {
     fn next_scramble(&mut self) -> String {
-        loop {
-            let mut solver = Solver::new(&self.table, Self::SEARCH_BOUND, None);
-            // The scramble is the inverse of the solver's solution. The
-            // solver tries shorter solutions first, so a state that is one
-            // move from solved always comes back as a one-move scramble.
-            let Ok(moves) = scramble_from_state(self.random_state(), &mut solver) else {
-                continue;
-            };
-            if moves.len() >= Self::MIN_MOVES {
-                let moves: Vec<String> = moves.iter().map(ToString::to_string).collect();
-                return moves.join(" ");
-            }
-        }
+        let moves = match self.pick_case() {
+            Some(case) => self.oll_scramble(case),
+            None => loop {
+                if let Some(moves) = self.scramble_to(generate_random_state())
+                    && moves.len() >= Self::MIN_MOVES
+                {
+                    break moves;
+                }
+            },
+        };
+        let moves: Vec<String> = moves.iter().map(ToString::to_string).collect();
+        moves.join(" ")
     }
 
     fn set_kind(&mut self, kind: &ScrambleKind) {
@@ -133,8 +179,9 @@ pub struct ScrambleQueue {
     wanted: Arc<Mutex<Request>>,
 }
 
-/// The kind of scramble being asked for. `number` goes up each time the
-/// kind changes, which is how scrambles of the old kind are told apart.
+/// The kind of scramble being asked for. `number` goes up each time
+/// scrambles already generated stop being wanted, which is how those are
+/// told apart.
 #[derive(Default)]
 struct Request {
     number: u64,
@@ -157,15 +204,16 @@ impl ScrambleQueue {
         let request = Arc::clone(&wanted);
         thread::spawn(move || {
             let mut scrambler = make_scrambler();
-            let mut number = 0;
+            let mut kind = ScrambleKind::default();
             loop {
-                {
+                let number = {
                     let request = lock(&request);
-                    if request.number != number {
-                        number = request.number;
-                        scrambler.set_kind(&request.kind);
+                    if request.kind != kind {
+                        kind = request.kind.clone();
+                        scrambler.set_kind(&kind);
                     }
-                }
+                    request.number
+                };
                 // `send` blocks while the buffer is full and fails once the
                 // queue has been dropped, which ends the thread.
                 if sender.send((number, scrambler.next_scramble())).is_err() {
@@ -192,6 +240,13 @@ impl ScrambleQueue {
         let mut wanted = lock(&self.wanted);
         wanted.number += 1;
         wanted.kind = kind;
+    }
+
+    /// Asks for scrambles of a slightly different kind from now on, such as
+    /// the same cases with other weights. Those already generated are still
+    /// good enough to hand out.
+    pub fn adjust_kind(&self, kind: ScrambleKind) {
+        lock(&self.wanted).kind = kind;
     }
 }
 
@@ -252,9 +307,13 @@ mod tests {
         let mut scrambler = Cube333::new();
 
         for case in oll::cases() {
-            scrambler.set_kind(&ScrambleKind::Oll(vec![case.number]));
+            scrambler.set_kind(&ScrambleKind::Oll(vec![(case.number, 1)]));
             let scramble = scrambler.next_scramble();
-            let cube = CubieCube::from(&parse(&scramble));
+            let moves = parse(&scramble);
+            let cube = CubieCube::from(&moves);
+            // Short enough to be worth having, and too long to be an alg
+            // for the case done backwards.
+            assert!((14..=19).contains(&moves.len()), "length: {scramble}");
 
             // Some turn of the top layer puts the case the way round its
             // alg is done from, and the alg then orients the last layer.
@@ -279,7 +338,7 @@ mod tests {
     fn oll_scrambles_are_drawn_from_every_case_asked_for() {
         let mut scrambler = Cube333::new();
         // OLL 1 has every edge of the last layer flipped and OLL 27 none.
-        scrambler.set_kind(&ScrambleKind::Oll(vec![1, 27]));
+        scrambler.set_kind(&ScrambleKind::Oll(vec![(1, 100), (27, 100)]));
 
         let mut flipped_edges = Vec::new();
         for _ in 0..40 {
@@ -294,6 +353,22 @@ mod tests {
                 .iter()
                 .all(|&flipped| flipped == 0 || flipped == 4)
         );
+    }
+
+    #[test]
+    fn oll_cases_come_up_in_proportion_to_their_weights() {
+        let mut scrambler = Cube333::new();
+        scrambler.set_kind(&ScrambleKind::Oll(vec![(1, 100), (27, 900), (33, 0)]));
+
+        let mut counts = [0; oll::COUNT + 1];
+        for _ in 0..150 {
+            let case = oll::identify(&scrambler.next_scramble()).unwrap();
+            counts[usize::from(case)] += 1;
+        }
+
+        // A tenth of them should be OLL 1: 15, give or take 4 or so.
+        assert_eq!(counts[1] + counts[27], 150);
+        assert!((2..=40).contains(&counts[1]), "OLL 1: {}", counts[1]);
     }
 
     #[test]
@@ -356,9 +431,19 @@ mod tests {
         // Let the buffer fill with scrambles of the old kind.
         thread::sleep(Duration::from_millis(20));
 
-        queue.set_kind(ScrambleKind::Oll(vec![27]));
+        queue.set_kind(ScrambleKind::Oll(vec![(27, 1)]));
         let scramble = wait_for(&queue);
-        assert!(scramble.starts_with("OLL [27] scramble "), "{scramble}");
+        assert!(
+            scramble.starts_with("OLL [(27, 1)] scramble "),
+            "{scramble}"
+        );
+
+        // A kind that is only adjusted takes over once the scrambles made
+        // before it have been handed out.
+        queue.adjust_kind(ScrambleKind::Oll(vec![(27, 5)]));
+        let before: Vec<String> = (0..10).map(|_| wait_for(&queue)).collect();
+        assert!(before[0].starts_with("OLL [(27, 1)] "), "{before:?}");
+        assert!(before[9].starts_with("OLL [(27, 5)] "), "{before:?}");
 
         queue.set_kind(ScrambleKind::Random);
         let scramble = wait_for(&queue);

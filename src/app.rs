@@ -105,6 +105,9 @@ pub struct App {
     /// The OLL cases scrambles are being generated for. With none, scrambles
     /// are of the whole cube.
     pub oll_cases: Vec<u8>,
+    /// The mean time of each OLL case's recent solves in this session,
+    /// which decides how often each comes up.
+    pub oll_means: oll::Means,
     /// The list of OLL cases, while it is open.
     pub oll_picker: Option<OllPicker>,
     /// A question waiting for the user's answer.
@@ -138,6 +141,7 @@ impl App {
             scramble: None,
             picker: None,
             oll_cases: Vec::new(),
+            oll_means: [None; oll::COUNT],
             oll_picker: None,
             prompt: None,
             error: None,
@@ -356,12 +360,7 @@ impl App {
             return;
         }
         self.oll_cases = numbers;
-        let kind = if self.oll_cases.is_empty() {
-            ScrambleKind::Random
-        } else {
-            ScrambleKind::Oll(self.oll_cases.clone())
-        };
-        self.scrambles.set_kind(kind);
+        self.scrambles.set_kind(self.scramble_kind());
         // The scramble on screen is of the old kind.
         self.scramble = self.scrambles.try_next();
     }
@@ -513,15 +512,28 @@ impl App {
         }
     }
 
+    /// The kind of scramble wanted: the whole cube, or the OLL cases in
+    /// use, the slower of them more often.
+    fn scramble_kind(&self) -> ScrambleKind {
+        if self.oll_cases.is_empty() {
+            ScrambleKind::Random
+        } else {
+            ScrambleKind::Oll(oll::weights(&self.oll_cases, &self.oll_means))
+        }
+    }
+
     fn finish_solve(&mut self, now: Instant) {
         let Some(elapsed) = self.timer.stop(now) else {
             return;
         };
+        let scramble = self.scramble.take().unwrap_or_default();
+        // Worked out from the scramble, so it is right whatever made it.
+        let comment = oll::identify(&scramble).map(oll::tag).unwrap_or_default();
         self.solves.push(Solve {
             time_ms: elapsed.as_millis() as u64,
             penalty: Penalty::None,
-            scramble: self.scramble.take().unwrap_or_default(),
-            comment: String::new(),
+            scramble,
+            comment,
             timestamp: unix_time(),
         });
         self.selected = self.solves.len() - 1;
@@ -712,6 +724,15 @@ impl App {
     fn refresh_stats(&mut self) {
         let outcomes: Vec<Outcome> = self.solves.iter().map(Solve::outcome).collect();
         self.stats = SessionStats::compute(&outcomes);
+
+        let of_cases = self
+            .solves
+            .iter()
+            .filter_map(|solve| Some((oll::tagged(&solve.comment)?, solve.outcome())));
+        self.oll_means = oll::means(of_cases);
+        if !self.oll_cases.is_empty() {
+            self.scrambles.adjust_kind(self.scramble_kind());
+        }
     }
 }
 
@@ -1526,7 +1547,10 @@ mod tests {
         h.app.scramble = None;
         h.wait_for_scramble();
         let scramble = h.app.scramble.clone().unwrap();
-        assert!(scramble.starts_with("OLL [1, 3] scramble "), "{scramble}");
+        assert!(
+            scramble.starts_with("OLL [(1, 100), (3, 100)] scramble "),
+            "{scramble}"
+        );
 
         // The list reopens on the first chosen case. Clearing it goes back
         // to scrambling the whole cube.
@@ -1540,6 +1564,69 @@ mod tests {
         h.wait_for_scramble();
         let scramble = h.app.scramble.clone().unwrap();
         assert!(scramble.starts_with("scramble "), "{scramble}");
+    }
+
+    #[test]
+    fn a_solve_of_an_oll_case_is_tagged_with_it() {
+        let mut h = Harness::new(true);
+
+        h.solve(ms(5000));
+        // Sune, then antisune twice.
+        for (scramble, time) in [
+            ("R U2 R' U' R U' R'", 2000),
+            ("U R U R' U R U2 R'", 3000),
+            ("R U R' U R U2 R' U2", 5000),
+        ] {
+            h.app.scramble = Some(scramble.to_owned());
+            h.solve(ms(time));
+        }
+
+        let comments: Vec<String> = h.saved().into_iter().map(|s| s.comment).collect();
+        assert_eq!(comments, ["", "OLL 27", "OLL 26", "OLL 26"]);
+        assert_eq!(h.app.oll_means[26], Some(2000));
+        assert_eq!(h.app.oll_means[25], Some(4000));
+        assert_eq!(h.app.oll_means[0], None);
+    }
+
+    #[test]
+    fn slower_oll_cases_are_asked_for_more_often() {
+        let mut h = Harness::new(true);
+        let next_scramble = |h: &mut Harness| {
+            h.app.scramble = None;
+            h.wait_for_scramble();
+            h.app.scramble.clone().unwrap()
+        };
+        h.app.scramble = Some("R U2 R' U' R U' R'".to_owned());
+        h.solve(ms(2000));
+
+        // Choose 26 and 27. Only 27 has been timed, so they start level.
+        h.send(press('o'));
+        h.type_text("26 27 ");
+        h.enter();
+        let scramble = next_scramble(&mut h);
+        assert!(
+            scramble.starts_with("OLL [(26, 100), (27, 100)] "),
+            "{scramble}"
+        );
+
+        // An antisune that takes twice as long as the sune did. The
+        // scrambles already generated are used up first.
+        h.app.scramble = Some("U R U R' U R U2 R'".to_owned());
+        h.solve(ms(4000));
+        let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
+        assert!(
+            later[9].starts_with("OLL [(26, 400), (27, 100)] "),
+            "{later:?}"
+        );
+
+        // Deleting it leaves 26 untimed again.
+        h.send(press('x'));
+        h.send(press('y'));
+        let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
+        assert!(
+            later[9].starts_with("OLL [(26, 100), (27, 100)] "),
+            "{later:?}"
+        );
     }
 
     #[test]

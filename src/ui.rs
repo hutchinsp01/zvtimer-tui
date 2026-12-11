@@ -17,16 +17,16 @@ use crate::solve::{Outcome, format_ms};
 use crate::storage::SessionId;
 use crate::timer::TimerState;
 
-const SIDE_PANEL_WIDTH: u16 = 38;
+const SIDE_PANEL_WIDTH: u16 = 40;
 const RECORD_STYLE: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
 const STATS_PANEL_HEIGHT: u16 = 7;
 const PICKER_WIDTH: u16 = 58;
 /// How much of a session's name fits in the title of the solve list.
 const TITLE_NAME_WIDTH: usize = 24;
-const OLL_PICKER_WIDTH: u16 = 62;
+const OLL_PICKER_WIDTH: u16 = 58;
 const OLL_PICKER_HEIGHT: u16 = 18;
 /// The width of the side of the OLL list that shows the highlighted case.
-const OLL_CASE_WIDTH: u16 = 24;
+const OLL_CASE_WIDTH: u16 = 22;
 
 pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     let area = frame.area();
@@ -71,7 +71,7 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
         } else {
             body
         };
-        draw_oll_picker(frame, picker, area);
+        draw_oll_picker(frame, app, picker, area);
     }
 }
 
@@ -179,6 +179,13 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = Block::bordered().title(title);
     let visible_rows = block.inner(area).height.saturating_sub(1) as usize;
+    // The OLL case of each solve gets a column once any solve has one.
+    let cases: Vec<Option<u8>> = app
+        .solves
+        .iter()
+        .map(|solve| oll::tagged(&solve.comment))
+        .collect();
+    let show_cases = cases.iter().any(Option::is_some);
 
     // Row 0 is the newest solve. Scroll just far enough to keep the selected
     // row in view.
@@ -191,18 +198,22 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
     let rows = (first_row..count).take(visible_rows).map(|row| {
         let index = count - 1 - row;
         // Each cell's text, and whether it was a record.
-        let cells = [
+        let case = cases[index].map(|case| case.to_string());
+        let mut cells = vec![
             ((index + 1).to_string(), false),
             (app.solves[index].display(), stats.single_records[index]),
             (average(stats.ao5[index]), stats.ao5_records[index]),
             (average(stats.ao12[index]), stats.ao12_records[index]),
         ];
+        if show_cases {
+            cells.push((case.unwrap_or_default(), false));
+        }
         let row_style = if index == app.selected {
             Style::new().reversed()
         } else {
             Style::new()
         };
-        Row::new(cells.map(|(text, is_record)| {
+        Row::new(cells.into_iter().map(|(text, is_record)| {
             let style = if is_record {
                 RECORD_STYLE
             } else {
@@ -213,13 +224,20 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
         .style(row_style)
     });
 
-    let header = ["#", "time", "ao5", "ao12"].map(|title| Line::from(title).right_aligned());
-    let widths = [
+    let mut header = vec!["#", "time", "ao5", "ao12"];
+    let mut widths = vec![
         Constraint::Length(5),
         Constraint::Length(9),
         Constraint::Length(8),
         Constraint::Length(8),
     ];
+    if show_cases {
+        header.push("oll");
+        widths.push(Constraint::Length(3));
+    }
+    let header = header
+        .into_iter()
+        .map(|title| Line::from(title).right_aligned());
     let table = Table::new(rows, widths)
         .header(Row::new(header).dim())
         .block(block);
@@ -333,9 +351,10 @@ fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
     frame.render_widget(table, area);
 }
 
-/// The list of OLL cases, with a picture of the highlighted one beside it,
-/// drawn over the middle of `area`.
-fn draw_oll_picker(frame: &mut Frame, picker: &OllPicker, area: Rect) {
+/// The list of OLL cases, each with the mean of its recent solves, and a
+/// picture of the highlighted one beside it, drawn over the middle of
+/// `area`.
+fn draw_oll_picker(frame: &mut Frame, app: &App, picker: &OllPicker, area: Rect) {
     let area = area.centered(
         Constraint::Length(OLL_PICKER_WIDTH),
         Constraint::Length(OLL_PICKER_HEIGHT),
@@ -373,10 +392,12 @@ fn draw_oll_picker(frame: &mut Frame, picker: &OllPicker, area: Rect) {
             } else {
                 Style::new()
             };
+            let mean = app.oll_means[index].map(format_ms).unwrap_or_default();
             Row::new([
                 Line::from(tick).green(),
                 Line::from(case.number.to_string()).right_aligned(),
                 Line::from(case.shape),
+                Line::from(mean).right_aligned(),
             ])
             .style(style)
         });
@@ -384,6 +405,7 @@ fn draw_oll_picker(frame: &mut Frame, picker: &OllPicker, area: Rect) {
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Fill(1),
+        Constraint::Length(6),
     ];
     frame.render_widget(Table::new(rows, widths), list_area);
 
@@ -973,6 +995,33 @@ mod tests {
         let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
         let highlighted = render_cells(&app, 100, 30, reversed).join("");
         assert_eq!(highlighted, "✓ 27 Cross: Sune");
+    }
+
+    #[test]
+    fn solves_of_oll_cases_show_which_and_the_list_shows_their_means() {
+        let of_case = |time_ms, case: &str| Solve {
+            comment: case.to_owned(),
+            ..solve(time_ms, Penalty::None)
+        };
+        let solves = vec![
+            solve(61_230, Penalty::None),
+            of_case(2_000, "OLL 27"),
+            of_case(3_000, "OLL 27"),
+            of_case(4_500, "OLL 5"),
+        ];
+        let (mut app, _dir) = app_with(solves);
+
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("│ # time ao5 ao12 oll │"), "{screen}");
+        assert!(screen.contains("│ 4 4.50 5 │"), "{screen}");
+        assert!(screen.contains("│ 2 2.00 27 │"), "{screen}");
+        assert!(screen.contains("│ 1 1:01.23 │"), "{screen}");
+
+        press(&mut app, "o27");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("27 Cross: Sune 2.50"), "{screen}");
+        // The list is over the clock, leaving the solves in view.
+        assert!(screen.contains("│ 2 2.00 27 │"), "{screen}");
     }
 
     #[test]
