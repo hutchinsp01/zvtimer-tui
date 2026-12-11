@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::oll;
+use crate::cases::CaseSet;
 use crate::scramble::{ScrambleChoice, ScrambleType};
 use crate::solve::{Outcome, Penalty, Solve};
 
@@ -43,12 +43,15 @@ const FIRST_SESSION_NAME: &str = "zvtimer";
 /// How many sessions csTimer takes a file to have when it doesn't say.
 const DEFAULT_SESSION_COUNT: u64 = 15;
 /// Where a session's entry says what its scrambles are of, in its `opt`,
-/// and what csTimer calls its own OLL scrambles there.
+/// and what csTimer calls its own OLL and PLL scrambles there.
 const SCRAMBLE_TYPE: &str = "scrType";
 const OLL_SCRAMBLES: &str = "oll";
+const PLL_SCRAMBLES: &str = "pll";
 /// Where a session's `opt` lists the OLL cases chosen for it. csTimer has
 /// nothing like it for a session, so the name is our own.
 const OLL_CASES: &str = "zvtimerOllCases";
+/// The same for the PLL cases, which are listed by their letters.
+const PLL_CASES: &str = "zvtimerPllCases";
 const PENALTY_PLUS_TWO: i64 = 2000;
 const PENALTY_DNF: i64 = -1;
 
@@ -212,25 +215,37 @@ impl SolveFile {
     }
 
     /// What the current session's scrambles are of. Any of csTimer's types
-    /// other than OLL counts as the whole cube.
+    /// other than OLL and PLL counts as the whole cube.
     pub fn scramble_choice(&self) -> ScrambleChoice {
         let opt = self.entry(self.current).and_then(|entry| entry.get("opt"));
         let setting = |name: &str| opt.and_then(|opt| opt.get(name));
 
         let kind = match setting(SCRAMBLE_TYPE).and_then(Value::as_str) {
             Some(OLL_SCRAMBLES) => ScrambleType::Oll,
+            Some(PLL_SCRAMBLES) => ScrambleType::Pll,
             _ => ScrambleType::Cube,
         };
-        let mut oll_cases: Vec<u8> = setting(OLL_CASES)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|number| u8::try_from(number.as_u64()?).ok())
-            .filter(|&number| oll::case(number).is_some())
-            .collect();
-        oll_cases.sort_unstable();
-        oll_cases.dedup();
-        ScrambleChoice { kind, oll_cases }
+        // The cases listed that there are, in order.
+        let cases = |set: CaseSet, name: &str| {
+            let listed = setting(name).and_then(Value::as_array);
+            let mut cases: Vec<u8> = listed
+                .into_iter()
+                .flatten()
+                .filter_map(|case| match case {
+                    Value::String(label) => set.labelled(label),
+                    number => set.case(u8::try_from(number.as_u64()?).ok()?),
+                })
+                .map(|case| case.number)
+                .collect();
+            cases.sort_unstable();
+            cases.dedup();
+            cases
+        };
+        ScrambleChoice {
+            kind,
+            oll_cases: cases(CaseSet::Oll, OLL_CASES),
+            pll_cases: cases(CaseSet::Pll, PLL_CASES),
+        }
     }
 
     /// Sets what the current session's scrambles are of.
@@ -243,21 +258,36 @@ impl SolveFile {
             return;
         };
 
-        let was_oll = opt.get(SCRAMBLE_TYPE).and_then(Value::as_str) == Some(OLL_SCRAMBLES);
+        let was = opt.get(SCRAMBLE_TYPE).and_then(Value::as_str);
+        let was_ours = matches!(was, Some(OLL_SCRAMBLES | PLL_SCRAMBLES));
         match choice.kind {
             ScrambleType::Oll => {
                 opt.insert(SCRAMBLE_TYPE.to_owned(), json!(OLL_SCRAMBLES));
             }
+            ScrambleType::Pll => {
+                opt.insert(SCRAMBLE_TYPE.to_owned(), json!(PLL_SCRAMBLES));
+            }
             // Leave alone a type of csTimer's that isn't one of ours.
-            ScrambleType::Cube if was_oll => {
+            ScrambleType::Cube if was_ours => {
                 opt.shift_remove(SCRAMBLE_TYPE);
             }
             ScrambleType::Cube => {}
         }
-        if choice.oll_cases.is_empty() {
-            opt.shift_remove(OLL_CASES);
-        } else {
-            opt.insert(OLL_CASES.to_owned(), json!(choice.oll_cases));
+
+        let labels: Vec<&str> = choice
+            .pll_cases
+            .iter()
+            .filter_map(|&number| Some(&*CaseSet::Pll.case(number)?.label))
+            .collect();
+        for (name, cases) in [
+            (OLL_CASES, json!(choice.oll_cases)),
+            (PLL_CASES, json!(labels)),
+        ] {
+            if cases.as_array().is_some_and(Vec::is_empty) {
+                opt.shift_remove(name);
+            } else {
+                opt.insert(name.to_owned(), cases);
+            }
         }
     }
 
@@ -999,6 +1029,7 @@ mod tests {
         let oll = ScrambleChoice {
             kind: ScrambleType::Oll,
             oll_cases: vec![5, 27],
+            pll_cases: vec![],
         };
         file.set_scramble_choice(&oll);
         file.write().unwrap();
@@ -1014,6 +1045,7 @@ mod tests {
         let cube = ScrambleChoice {
             kind: ScrambleType::Cube,
             oll_cases: vec![5, 27],
+            pll_cases: vec![],
         };
         file.set_scramble_choice(&cube);
         file.write().unwrap();
@@ -1026,6 +1058,21 @@ mod tests {
         assert_eq!(reopened.scramble_choice(), cube);
         reopened.switch_to(first).unwrap();
         assert_eq!(reopened.scramble_choice(), oll);
+
+        // PLL cases are listed by their letters, beside the OLL ones.
+        let pll = ScrambleChoice {
+            kind: ScrambleType::Pll,
+            oll_cases: vec![5, 27],
+            pll_cases: vec![1, 16],
+        };
+        reopened.set_scramble_choice(&pll);
+        reopened.write().unwrap();
+        assert_eq!(
+            written(&path)["properties"]["sessionData"]["1"]["opt"],
+            json!({ "scrType": "pll", "zvtimerOllCases": [5, 27], "zvtimerPllCases": ["Aa", "T"] })
+        );
+        let (reopened, _) = SolveFile::open(&path).unwrap();
+        assert_eq!(reopened.scramble_choice(), pll);
     }
 
     #[test]
@@ -1033,7 +1080,8 @@ mod tests {
         let (_dir, path) = file_with(concat!(
             r#"{"session1":[],"properties":{"sessionN":1,"sessionData":"#,
             r#""{\"1\":{\"name\":\"2x2\",\"opt\":{\"scrType\":\"222so\","#,
-            r#"\"zvtimerOllCases\":[99,27,\"x\",27,3]},\"rank\":1}}"}}"#,
+            r#"\"zvtimerOllCases\":[99,27,\"x\",27,3],"#,
+            r#"\"zvtimerPllCases\":[\"T\",\"Q\",3,\"Aa\",\"T\"]},\"rank\":1}}"}}"#,
         ));
         let (mut file, _) = SolveFile::open(&path).unwrap();
 
@@ -1041,6 +1089,7 @@ mod tests {
         let choice = file.scramble_choice();
         assert_eq!(choice.kind, ScrambleType::Cube);
         assert_eq!(choice.oll_cases, [3, 27]);
+        assert_eq!(choice.pll_cases, [1, 3, 16]);
 
         file.set_scramble_choice(&ScrambleChoice::default());
         file.write().unwrap();

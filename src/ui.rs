@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Local};
+use kewb::Color as Sticker;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -12,7 +13,9 @@ use ratatui::widgets::{Block, Clear, Padding, Paragraph, Row, Table, Wrap};
 use tui_big_text::{BigText, PixelSize};
 
 use crate::app::{App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
+use crate::cases::{self, CaseSet};
 use crate::oll::{self, Diagram};
+use crate::pll::{self, Picture};
 use crate::scramble::ScrambleType;
 use crate::solve::{Outcome, format_ms};
 use crate::storage::SessionId;
@@ -26,19 +29,21 @@ const PICKER_WIDTH: u16 = 58;
 const TITLE_NAME_WIDTH: usize = 24;
 const SCRAMBLE_MENU_WIDTH: u16 = 76;
 const SCRAMBLE_MENU_HEIGHT: u16 = 21;
-/// The width of the side of the OLL tab that shows the highlighted case.
-const OLL_CASE_WIDTH: u16 = 22;
+/// The width of the side of a tab of cases that shows the highlighted one.
+const CASE_WIDTH: u16 = 22;
 /// The clock is left at least this much height by the panel of cases under
 /// it: enough for its largest lettering.
 const CLOCK_MIN_HEIGHT: u16 = 12;
 /// The most rows of cases shown under the clock before they are put in
-/// more columns.
+/// more columns, if there is the width for those.
 const CASES_MAX_ROWS: usize = 15;
 /// The width of a column of cases: its number, solves, DNFs, best, mean
 /// and recent mean, and the gap before the next column.
 const CASE_COLUMN_WIDTH: u16 = 33;
 /// How much of a case's name is shown when there is only one column.
 const CASE_NAME_WIDTH: usize = 20;
+/// The orange of a cube's stickers, which terminals have no name for.
+const ORANGE: Color = Color::Indexed(208);
 
 pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     let area = frame.area();
@@ -59,7 +64,7 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(SIDE_PANEL_WIDTH)]).areas(body);
     // The cases being practised go under the clock, if there are any and
     // there is room.
-    let cases = shown_cases(app);
+    let (case_set, cases) = shown_cases(app);
     let cases_layout = CasesLayout::fit(cases.len(), main);
     let cases_height = cases_layout.map_or(0, |layout| layout.rows as u16 + 3);
     let [clock_area, cases_area] =
@@ -72,7 +77,7 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     draw_clock(frame, app, now, clock_block.inner(clock_area));
     frame.render_widget(clock_block, clock_area);
     if let Some(layout) = cases_layout {
-        draw_cases(frame, app, &cases, layout, cases_area);
+        draw_cases(frame, app, case_set, &cases, layout, cases_area);
     }
     draw_solves(frame, app, solves_area);
     draw_stats(frame, app, stats_area);
@@ -98,11 +103,11 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
         None => Line::from("generating scramble…").dim(),
     };
     let choice = &app.scramble_choice;
-    let title = match (choice.kind, choice.oll_cases.as_slice()) {
-        (ScrambleType::Cube, _) => " Scramble · 3x3x3 ".to_owned(),
-        (ScrambleType::Oll, []) => " Scramble · OLL · every case ".to_owned(),
-        (ScrambleType::Oll, [case]) => format!(" Scramble · OLL {case} "),
-        (ScrambleType::Oll, cases) => format!(" Scramble · OLL · {} cases ", cases.len()),
+    let title = match choice.practised() {
+        None => format!(" Scramble · {} ", choice.kind.name()),
+        Some((set, [])) => format!(" Scramble · {} · every case ", set.name()),
+        Some((set, [case])) => format!(" Scramble · {} ", cases::tag((set, *case))),
+        Some((set, cases)) => format!(" Scramble · {} · {} cases ", set.name(), cases.len()),
     };
     let block = Block::bordered().title(title).title_bottom(
         Line::from(format!(" {} ", display_path(app.file().path())))
@@ -198,9 +203,16 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = Block::bordered().title(title);
     let visible_rows = block.inner(area).height.saturating_sub(1) as usize;
-    // The OLL case of each solve gets a column once any solve has one.
+    // The case of each solve gets a column once any solve has one, headed
+    // with the set the cases are of if they are all of one, and as the
+    // last layer's if not.
     let cases = &app.solve_cases;
-    let show_cases = cases.iter().any(Option::is_some);
+    let mut sets = cases.iter().flatten().map(|&(set, _)| set);
+    let cases_title = match sets.next() {
+        Some(set) if sets.all(|other| other == set) => Some(set.name().to_lowercase()),
+        Some(_) => Some("ll".to_owned()),
+        None => None,
+    };
 
     // Row 0 is the newest solve. Scroll just far enough to keep the selected
     // row in view.
@@ -217,14 +229,15 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
             .get(index)
             .copied()
             .flatten()
-            .map(|case| case.to_string());
+            .and_then(|(set, number)| set.case(number))
+            .map(|case| case.label.clone());
         let mut cells = vec![
             ((index + 1).to_string(), false),
             (app.solves[index].display(), stats.single_records[index]),
             (average(stats.ao5[index]), stats.ao5_records[index]),
             (average(stats.ao12[index]), stats.ao12_records[index]),
         ];
-        if show_cases {
+        if cases_title.is_some() {
             cells.push((case.unwrap_or_default(), false));
         }
         let row_style = if index == app.selected {
@@ -250,8 +263,8 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(8),
         Constraint::Length(8),
     ];
-    if show_cases {
-        header.push("oll");
+    if let Some(title) = &cases_title {
+        header.push(title);
         widths.push(Constraint::Length(3));
     }
     let header = header
@@ -370,18 +383,30 @@ fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
     frame.render_widget(table, area);
 }
 
-/// The OLL cases worth showing stats for, as indexes into `oll::cases()`:
-/// those the session's scrambles are for, and any others it has solves of.
-fn shown_cases(app: &App) -> Vec<usize> {
-    let choice = &app.scramble_choice;
-    let chosen =
-        |number: u8| choice.kind == ScrambleType::Oll && choice.oll_cases.contains(&number);
-    oll::cases()
+/// The cases worth showing stats for, as a set and indexes into its cases:
+/// those the session's scrambles are for, and any others of that set it has
+/// solves of. A session whose scrambles aren't for cases shows the first
+/// set it has solves of.
+fn shown_cases(app: &App) -> (CaseSet, Vec<usize>) {
+    let has_solves = |set: CaseSet| app.case_stats(set).iter().any(|stats| stats.solves > 0);
+    let practised = app.scramble_choice.practised();
+    let set = match practised {
+        Some((set, _)) => set,
+        None => CaseSet::ALL
+            .into_iter()
+            .find(|&set| has_solves(set))
+            .unwrap_or(CaseSet::Oll),
+    };
+    let chosen = practised.map_or(&[][..], |(_, chosen)| chosen);
+    let stats = app.case_stats(set);
+    let shown = set
+        .cases()
         .iter()
         .enumerate()
-        .filter(|&(index, case)| app.oll_stats[index].solves > 0 || chosen(case.number))
+        .filter(|&(index, case)| stats[index].solves > 0 || chosen.contains(&case.number))
         .map(|(index, _)| index)
-        .collect()
+        .collect();
+    (set, shown)
 }
 
 /// How the panel of cases is laid out: in columns, filled one after another.
@@ -393,17 +418,17 @@ struct CasesLayout {
 
 impl CasesLayout {
     /// The layout for this many cases under a clock that has `area` to
-    /// share with them: as few columns as keep the rows within what there
-    /// is room for. `None` if there are no cases or no room.
+    /// share with them: as few columns as keep the rows to `CASES_MAX_ROWS`,
+    /// and more rows than that if there is the height for them but not the
+    /// width for the columns. `None` if there are no cases or no room.
     fn fit(cases: usize, area: Rect) -> Option<Self> {
         let room = area.height.saturating_sub(CLOCK_MIN_HEIGHT + 3) as usize;
-        let max_rows = room.min(CASES_MAX_ROWS);
-        if cases == 0 || max_rows == 0 {
+        if cases == 0 || room == 0 {
             return None;
         }
         let max_columns = (area.width.saturating_sub(4) / CASE_COLUMN_WIDTH).max(1) as usize;
-        let columns = cases.div_ceil(max_rows).min(max_columns);
-        let rows = cases.div_ceil(columns).min(max_rows);
+        let columns = cases.div_ceil(room.min(CASES_MAX_ROWS)).min(max_columns);
+        let rows = cases.div_ceil(columns).min(room);
         Some(Self { columns, rows })
     }
 }
@@ -411,7 +436,14 @@ impl CasesLayout {
 /// How the solves of each case in `cases` have gone in this session: how
 /// many, how many of them DNFs, the best, the mean of them all and the mean
 /// of the latest.
-fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout, area: Rect) {
+fn draw_cases(
+    frame: &mut Frame,
+    app: &App,
+    set: CaseSet,
+    cases: &[usize],
+    layout: CasesLayout,
+    area: Rect,
+) {
     let fit = layout.columns * layout.rows;
     let note = if fit < cases.len() {
         format!(" {fit} of {} cases ", cases.len())
@@ -419,7 +451,7 @@ fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout
         String::new()
     };
     let block = Block::bordered()
-        .title(" OLL cases ")
+        .title(format!(" {} cases ", set.name()))
         .title_bottom(Line::from(note).dim().right_aligned())
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
@@ -436,9 +468,14 @@ fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout
             0 => String::new(),
             width => format!(" {:<width$}", truncate(name, width)),
         };
-        format!("{number:>2}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6}")
+        // Numbers line up on the right, and letters on the left.
+        let number = match set {
+            CaseSet::Oll => format!("{number:>2}"),
+            CaseSet::Pll => format!("{number:<2}"),
+        };
+        format!("{number}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6}")
     };
-    let recent = format!("last{}", oll::RECENT);
+    let recent = format!("last{}", cases::RECENT);
     let count = |count: usize| match count {
         0 => String::new(),
         count => count.to_string(),
@@ -451,10 +488,10 @@ fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout
         let header = entry("#", "case", ["n", "dnf", "best", "mean", &recent]);
         let header = Line::from(header).dim();
         let rows = column.iter().map(|&index| {
-            let stats = app.oll_stats[index];
-            let case = &oll::cases()[index];
+            let stats = app.case_stats(set)[index];
+            let case = &set.cases()[index];
             Line::from(entry(
-                &case.number.to_string(),
+                &case.label,
                 case.shape,
                 [
                     &count(stats.solves),
@@ -478,10 +515,11 @@ fn draw_scramble_menu(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: R
         Constraint::Length(SCRAMBLE_MENU_WIDTH),
         Constraint::Length(SCRAMBLE_MENU_HEIGHT),
     );
-    let note = match (menu.tab, menu.chosen.iter().filter(|&&on| on).count()) {
-        (ScrambleType::Cube, _) => String::new(),
-        (ScrambleType::Oll, 0) => " none chosen: every case comes up ".to_owned(),
-        (ScrambleType::Oll, count) => format!(" {count} chosen "),
+    let chosen = |set| menu.list(set).chosen.iter().filter(|&&on| on).count();
+    let note = match menu.tab.case_set().map(chosen) {
+        None => String::new(),
+        Some(0) => " none chosen: every case comes up ".to_owned(),
+        Some(count) => format!(" {count} chosen "),
     };
     let block = Block::bordered()
         .title(" Scramble ")
@@ -507,49 +545,56 @@ fn draw_scramble_menu(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: R
     });
     frame.render_widget(Line::from_iter(tabs), tabs_area);
 
-    match menu.tab {
-        ScrambleType::Cube => frame.render_widget(
+    match menu.tab.case_set() {
+        None => frame.render_widget(
             Paragraph::new("Scrambles of the whole cube, from a random state.").dim(),
             tab_area,
         ),
-        ScrambleType::Oll => draw_oll_tab(frame, app, menu, tab_area),
+        Some(set) => draw_cases_tab(frame, app, menu, set, tab_area),
     }
 }
 
-/// The list of OLL cases with how the solves of each have gone, and a
+/// The list of a set's cases with how the solves of each have gone, and a
 /// picture of the highlighted one beside it.
-fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
+fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSet, area: Rect) {
     let [list_area, case_area] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(OLL_CASE_WIDTH)]).areas(area);
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(CASE_WIDTH)]).areas(area);
+    let list = menu.list(set);
+    let cases = set.cases();
 
     // Scroll to keep the highlighted row in the middle where that's
     // possible, so the cases either side of it can be seen.
     let visible_rows = list_area.height.saturating_sub(1) as usize;
-    let first_row = menu
+    let first_row = list
         .highlighted
         .saturating_sub(visible_rows / 2)
-        .min(oll::COUNT.saturating_sub(visible_rows));
+        .min(cases.len().saturating_sub(visible_rows));
     let time = |ms: Option<u64>| ms.map(format_ms).unwrap_or_default();
-    let rows = oll::cases()
+    // Numbers line up on the right, and letters on the left.
+    let label = |label: &str| match set {
+        CaseSet::Oll => Line::from(label.to_owned()).right_aligned(),
+        CaseSet::Pll => Line::from(label.to_owned()),
+    };
+    let rows = cases
         .iter()
         .enumerate()
         .skip(first_row)
         .take(visible_rows)
         .map(|(index, case)| {
-            let tick = if menu.chosen[index] { "✓" } else { "" };
-            let style = if index == menu.highlighted {
+            let tick = if list.chosen[index] { "✓" } else { "" };
+            let style = if index == list.highlighted {
                 Style::new().reversed()
             } else {
                 Style::new()
             };
-            let stats = app.oll_stats[index];
+            let stats = app.case_stats(set)[index];
             let solves = match stats.solves {
                 0 => String::new(),
                 solves => solves.to_string(),
             };
             Row::new([
                 Line::from(tick).green(),
-                Line::from(case.number.to_string()).right_aligned(),
+                label(&case.label),
                 Line::from(case.shape),
                 Line::from(solves).right_aligned(),
                 Line::from(time(stats.best)).right_aligned(),
@@ -560,12 +605,12 @@ fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
         });
     let header = [
         Line::from(""),
-        Line::from("#").right_aligned(),
+        label("#"),
         Line::from("case"),
         Line::from("solves").right_aligned(),
         Line::from("best").right_aligned(),
         Line::from("mean").right_aligned(),
-        Line::from(format!("last{}", oll::RECENT)).right_aligned(),
+        Line::from(format!("last{}", cases::RECENT)).right_aligned(),
     ];
     let widths = [
         Constraint::Length(1),
@@ -579,8 +624,12 @@ fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
     let table = Table::new(rows, widths).header(Row::new(header).dim());
     frame.render_widget(table, list_area);
 
-    let Some(case) = oll::cases().get(menu.highlighted) else {
+    let Some(case) = cases.get(list.highlighted) else {
         return;
+    };
+    let picture = match set {
+        CaseSet::Oll => oll::case(case.number).map(|case| diagram_lines(&case.diagram)),
+        CaseSet::Pll => pll::case(case.number).map(|case| picture_lines(&case.picture)),
     };
     let [diagram_area, _, alg_area] = Layout::vertical([
         Constraint::Length(5),
@@ -589,7 +638,7 @@ fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
     ])
     .areas(case_area.inner(Margin::new(1, 1)));
     frame.render_widget(
-        Paragraph::new(diagram_lines(&case.diagram)).centered(),
+        Paragraph::new(picture.unwrap_or_default()).centered(),
         diagram_area,
     );
     frame.render_widget(
@@ -633,6 +682,42 @@ fn diagram_lines(diagram: &Diagram) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// A PLL case seen from above, drawn as an OLL case is. The top face is
+/// all yellow, and the bars around it are the colours of the stickers on
+/// the sides of the top layer, which is what tells the cases apart.
+fn picture_lines(picture: &Picture) -> Vec<Line<'static>> {
+    // The cube held as for the OLL cases, yellow on top, and with green
+    // at the front.
+    let colour = |sticker: Sticker| match sticker {
+        Sticker::U => Color::Yellow,
+        Sticker::F => Color::Green,
+        Sticker::R => ORANGE,
+        Sticker::B => Color::Blue,
+        Sticker::L => Color::Red,
+        Sticker::D => Color::White,
+    };
+    picture
+        .iter()
+        .enumerate()
+        .map(|(row, cells)| {
+            let spans = cells.iter().enumerate().map(|(column, &sticker)| {
+                let bar = match (row, column) {
+                    (0, _) => "▄▄",
+                    (4, _) => "▀▀",
+                    (_, 0) => " █",
+                    (_, 4) => "█ ",
+                    _ => "██",
+                };
+                match sticker {
+                    Some(sticker) => Span::styled(bar, Style::new().fg(colour(sticker))),
+                    None => Span::from("  "),
+                }
+            });
+            Line::from_iter(spans)
+        })
+        .collect()
+}
+
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match (&app.prompt, &app.error) {
         (Some(Prompt::Name(name)), _) => return draw_name_prompt(frame, app, name, area),
@@ -643,14 +728,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         )
         .dim(),
         (None, None) if app.scramble_menu.is_some() => {
-            let on_oll_tab = app
-                .scramble_menu
-                .as_ref()
-                .is_some_and(|menu| menu.tab == ScrambleType::Oll);
-            Line::from(if on_oll_tab {
-                " ←→ type · ↑↓ case · space choose · a all · c clear · 1-57 jump · enter use · esc cancel"
-            } else {
-                " ←→ type · enter use · esc cancel"
+            let tab = app.scramble_menu.as_ref().map(|menu| menu.tab);
+            Line::from(match tab.and_then(ScrambleType::case_set) {
+                Some(CaseSet::Oll) => {
+                    " ←→ type · ↑↓ case · space choose · a all · c clear · 1-57 jump · enter use · esc cancel"
+                }
+                Some(CaseSet::Pll) => {
+                    " ←→ type · ↑↓ case · space choose · a all · c clear · enter use · esc cancel"
+                }
+                None => " ←→ type · enter use · esc cancel",
             })
             .dim()
         }
@@ -1207,6 +1293,75 @@ mod tests {
     }
 
     #[test]
+    fn pll_cases_are_shown_as_oll_cases_are() {
+        let t_perm = Solve {
+            comment: "PLL T".to_owned(),
+            ..solve(2_500, Penalty::None)
+        };
+        let (mut app, _dir) = app_with(vec![t_perm]);
+
+        press(&mut app, "tll16 ");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("│ 3x3x3 OLL PLL"), "{screen}");
+        assert!(screen.contains("1 chosen"), "{screen}");
+        assert!(
+            screen.contains("# case solves best mean last12"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("✓ T Adjacent swap 1 2.50 2.50 2.50"),
+            "{screen}"
+        );
+        assert!(screen.contains("Ua Edges only"), "{screen}");
+        assert!(screen.contains("R U R' U' R' F R2"), "{screen}");
+        assert!(!screen.contains("1-57 jump"), "{screen}");
+
+        // The case's picture: all of the top face is yellow, and the
+        // stickers around it are the colours of the sides.
+        let yellow = |cell: &Cell| cell.fg == Color::Yellow;
+        let mut top = render_cells(&app, 100, 30, yellow);
+        top.retain(|line| !line.is_empty());
+        assert_eq!(top, ["██████", "██████", "██████"]);
+        // Three stickers of each, a block or two wide.
+        let mut blocks = 0;
+        for side in [Color::Green, Color::Red, Color::Blue, ORANGE] {
+            let stickers: String = render_cells(&app, 100, 30, |cell| cell.fg == side).concat();
+            let count = stickers.chars().filter(|&c| "█▄▀".contains(c)).count();
+            assert!((3..=6).contains(&count), "{side:?}: {count}");
+            blocks += count;
+        }
+        assert_eq!(blocks, 6 + 6 + 3 + 3);
+
+        // Once chosen, the case is named over the scramble and listed
+        // under the clock, and the solves say which they were of.
+        press(&mut app, "\n");
+        let screen = render(&app, 100, 34);
+        assert!(screen.contains("┌ Scramble · PLL T ─"), "{screen}");
+        assert!(screen.contains("┌ PLL cases ─"), "{screen}");
+        assert!(
+            screen.contains("│ T Adjacent swap 1 2.50 2.50 2.50 │"),
+            "{screen}"
+        );
+        assert!(screen.contains("│ # time ao5 ao12 pll │"), "{screen}");
+        assert!(screen.contains("│ 1 2.50 T │"), "{screen}");
+    }
+
+    #[test]
+    fn solves_of_both_sets_of_cases_are_told_apart() {
+        let of_case = |case: &str| Solve {
+            comment: case.to_owned(),
+            ..solve(2_000, Penalty::None)
+        };
+        let (app, _dir) = app_with(vec![of_case("OLL 27"), of_case("PLL T")]);
+
+        // The first set there are solves of is the one listed.
+        let screen = render(&app, 100, 34);
+        assert!(screen.contains("│ # time ao5 ao12 ll │"), "{screen}");
+        assert!(screen.contains("┌ OLL cases ─"), "{screen}");
+        assert!(!screen.contains("PLL cases"), "{screen}");
+    }
+
+    #[test]
     fn solves_of_oll_cases_show_which_and_the_oll_tab_shows_their_stats() {
         let of_case = |time_ms, case: &str| Solve {
             comment: case.to_owned(),
@@ -1305,10 +1460,11 @@ mod tests {
         // Every case chosen.
         press(&mut app, "tla\n");
 
-        // Room for one column of fifteen, then three, then all 57 in four.
+        // Width for one column, which is as long as there is height for.
+        // Then for three, which hold all 57, and for four of fifteen.
         let screen = render(&app, 100, 40);
-        assert!(screen.contains("│ 15 Knight move │"), "{screen}");
-        assert!(screen.contains("15 of 57 cases"), "{screen}");
+        assert!(screen.contains("│ 20 Dot │"), "{screen}");
+        assert!(screen.contains("20 of 57 cases"), "{screen}");
 
         let screen = render(&app, 150, 40);
         let header = "# n dnf best mean last12";
@@ -1316,8 +1472,9 @@ mod tests {
             screen.contains(&format!("│ {header} {header} {header} │")),
             "{screen}"
         );
-        assert!(screen.contains("│ 1 16 31 │"), "{screen}");
-        assert!(screen.contains("45 of 57 cases"), "{screen}");
+        assert!(screen.contains("│ 1 20 39 │"), "{screen}");
+        assert!(screen.contains("│ 19 38 57 │"), "{screen}");
+        assert!(!screen.contains("of 57 cases"), "{screen}");
 
         let screen = render(&app, 180, 40);
         assert!(screen.contains("│ 1 16 31 46 │"), "{screen}");

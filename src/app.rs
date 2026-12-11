@@ -10,8 +10,8 @@ use anyhow::Result;
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::cases::{self, CaseId, CaseSet, CaseStats};
 use crate::input::{HoldDetector, HoldEvent};
-use crate::oll;
 use crate::scramble::{ScrambleChoice, ScrambleKind, ScrambleQueue, ScrambleType};
 use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
 use crate::stats::SessionStats;
@@ -69,26 +69,45 @@ pub enum NameFor {
 pub struct ScrambleMenu {
     /// The type whose tab is open, which is the type that will be used.
     pub tab: ScrambleType,
-    /// Index into `oll::cases()` of the case highlighted on the OLL tab.
-    pub highlighted: usize,
-    /// Whether each OLL case is chosen, in the same order.
-    pub chosen: [bool; oll::COUNT],
+    /// The list of cases on the tab of each set of them, in the order of
+    /// `CaseSet::ALL`.
+    lists: [CaseList; 2],
     /// The digits of a case number being typed to jump to it.
     typed: String,
 }
 
+/// The cases of a set, as listed on its tab of the scramble menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseList {
+    /// Index into the set's cases of the one highlighted.
+    pub highlighted: usize,
+    /// Whether each case is chosen, in the same order.
+    pub chosen: Vec<bool>,
+}
+
+impl CaseList {
+    /// The numbers of the cases chosen.
+    fn numbers(&self) -> Vec<u8> {
+        (1..)
+            .zip(&self.chosen)
+            .filter(|&(_, &chosen)| chosen)
+            .map(|(number, _)| number)
+            .collect()
+    }
+}
+
 impl ScrambleMenu {
+    /// The list on the tab of this set of cases.
+    pub fn list(&self, set: CaseSet) -> &CaseList {
+        &self.lists[set.index()]
+    }
+
     /// What the menu would have scrambles be of if it were accepted now.
     pub fn choice(&self) -> ScrambleChoice {
-        let oll_cases = oll::cases()
-            .iter()
-            .zip(self.chosen)
-            .filter(|&(_, chosen)| chosen)
-            .map(|(case, _)| case.number)
-            .collect();
         ScrambleChoice {
             kind: self.tab,
-            oll_cases,
+            oll_cases: self.list(CaseSet::Oll).numbers(),
+            pll_cases: self.list(CaseSet::Pll).numbers(),
         }
     }
 }
@@ -111,11 +130,12 @@ pub struct App {
     pub picker: Option<usize>,
     /// What the current session's scrambles are of.
     pub scramble_choice: ScrambleChoice,
-    /// The OLL case each of `solves` was of, if it was of one.
-    pub solve_cases: Vec<Option<u8>>,
-    /// How the solves of each OLL case have gone in this session, which
-    /// decides how often each comes up.
-    pub oll_stats: oll::Stats,
+    /// The case each of `solves` was of, if it was of one.
+    pub solve_cases: Vec<Option<CaseId>>,
+    /// How the solves of each case of each set have gone in this session,
+    /// which decides how often each comes up. The sets are in the order of
+    /// `CaseSet::ALL`.
+    case_stats: [Vec<CaseStats>; 2],
     /// The menu for choosing what scrambles are of, while it is open.
     pub scramble_menu: Option<ScrambleMenu>,
     /// A question waiting for the user's answer.
@@ -150,7 +170,7 @@ impl App {
             picker: None,
             scramble_choice: ScrambleChoice::default(),
             solve_cases: Vec::new(),
-            oll_stats: [oll::CaseStats::default(); oll::COUNT],
+            case_stats: CaseSet::ALL.map(|set| vec![CaseStats::default(); set.cases().len()]),
             scramble_menu: None,
             prompt: None,
             error: None,
@@ -298,19 +318,30 @@ impl App {
         }
     }
 
-    /// Opens the scramble menu on the type in use, with the session's OLL
-    /// cases chosen and the first of them highlighted.
+    /// How the solves of each case of a set have gone in this session, in
+    /// order of the cases' numbers.
+    pub fn case_stats(&self, set: CaseSet) -> &[CaseStats] {
+        &self.case_stats[set.index()]
+    }
+
+    /// Opens the scramble menu on the type in use, with the session's
+    /// cases chosen on each tab and the first of them highlighted.
     fn open_scramble_menu(&mut self) {
-        let mut chosen = [false; oll::COUNT];
-        for &number in &self.scramble_choice.oll_cases {
-            if let Some(case) = chosen.get_mut(usize::from(number).wrapping_sub(1)) {
-                *case = true;
+        let lists = CaseSet::ALL.map(|set| {
+            let mut chosen = vec![false; set.cases().len()];
+            for &number in self.scramble_choice.cases(set) {
+                if let Some(case) = chosen.get_mut(usize::from(number).wrapping_sub(1)) {
+                    *case = true;
+                }
             }
-        }
+            CaseList {
+                highlighted: chosen.iter().position(|&chosen| chosen).unwrap_or(0),
+                chosen,
+            }
+        });
         self.scramble_menu = Some(ScrambleMenu {
             tab: self.scramble_choice.kind,
-            highlighted: chosen.iter().position(|&chosen| chosen).unwrap_or(0),
-            chosen,
+            lists,
             typed: String::new(),
         });
     }
@@ -336,51 +367,55 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab if pressed => {
                 menu.tab = tabs[(tab + tabs.len() - 1) % tabs.len()];
             }
-            _ if menu.tab == ScrambleType::Oll => {
-                menu.typed = typed;
-                Self::handle_oll_tab_key(&mut menu, code, pressed);
+            _ => {
+                if let Some(set) = menu.tab.case_set() {
+                    menu.typed = typed;
+                    Self::handle_cases_tab_key(&mut menu, set, code, pressed);
+                }
             }
-            _ => {}
         }
         self.scramble_menu = Some(menu);
     }
 
-    /// Handles a key that is for the list of cases on the menu's OLL tab.
-    fn handle_oll_tab_key(menu: &mut ScrambleMenu, code: KeyCode, pressed: bool) {
-        let last = oll::COUNT - 1;
+    /// Handles a key that is for the list of cases on one of the menu's
+    /// tabs.
+    fn handle_cases_tab_key(menu: &mut ScrambleMenu, set: CaseSet, code: KeyCode, pressed: bool) {
         let typed = mem::take(&mut menu.typed);
+        let list = &mut menu.lists[set.index()];
+        let count = list.chosen.len();
+        let last = count - 1;
 
         match code {
             // Moving through the list can auto-repeat; everything else acts
             // once per press.
             KeyCode::Up | KeyCode::Char('k') => {
-                menu.highlighted = menu.highlighted.saturating_sub(1);
+                list.highlighted = list.highlighted.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                menu.highlighted = (menu.highlighted + 1).min(last);
+                list.highlighted = (list.highlighted + 1).min(last);
             }
             _ if !pressed => menu.typed = typed,
-            KeyCode::Home => menu.highlighted = 0,
-            KeyCode::End => menu.highlighted = last,
+            KeyCode::Home => list.highlighted = 0,
+            KeyCode::End => list.highlighted = last,
             KeyCode::Char(' ') => {
-                menu.chosen[menu.highlighted] ^= true;
+                list.chosen[list.highlighted] ^= true;
             }
-            KeyCode::Char('a') => menu.chosen = [true; oll::COUNT],
-            KeyCode::Char('c') => menu.chosen = [false; oll::COUNT],
+            KeyCode::Char('a') => list.chosen.fill(true),
+            KeyCode::Char('c') => list.chosen.fill(false),
             KeyCode::Char(digit @ '0'..='9') => {
                 // Carry on the number if that makes one of a case, and
                 // start another if not.
                 let case_at = |digits: &str| match digits.parse::<usize>() {
-                    Ok(number) if (1..=oll::COUNT).contains(&number) => Some(number - 1),
+                    Ok(number) if (1..=count).contains(&number) => Some(number - 1),
                     _ => None,
                 };
                 let longer = format!("{typed}{digit}");
                 let alone = digit.to_string();
                 if let Some(index) = case_at(&longer) {
-                    menu.highlighted = index;
+                    list.highlighted = index;
                     menu.typed = longer;
                 } else if let Some(index) = case_at(&alone) {
-                    menu.highlighted = index;
+                    list.highlighted = index;
                     menu.typed = alone;
                 }
             }
@@ -557,20 +592,15 @@ impl App {
         }
     }
 
-    /// The kind of scramble wanted: the whole cube, or the session's OLL
-    /// cases, the slower of them more often.
+    /// The kind of scramble wanted: the whole cube, or the session's cases
+    /// of a set, the slower of them more often.
     fn scramble_kind(&self) -> ScrambleKind {
-        match self.scramble_choice.kind {
-            ScrambleType::Cube => ScrambleKind::Random,
-            ScrambleType::Oll => {
-                let all: Vec<u8> = oll::cases().iter().map(|case| case.number).collect();
-                let cases = match self.scramble_choice.oll_cases.as_slice() {
-                    [] => &all,
-                    chosen => chosen,
-                };
-                ScrambleKind::Oll(oll::weights(cases, &self.oll_stats))
-            }
-        }
+        let Some((set, chosen)) = self.scramble_choice.practised() else {
+            return ScrambleKind::Random;
+        };
+        let all = set.numbers();
+        let cases = if chosen.is_empty() { &all } else { chosen };
+        ScrambleKind::Cases(set, cases::weights(cases, self.case_stats(set)))
     }
 
     fn finish_solve(&mut self, now: Instant) {
@@ -579,7 +609,9 @@ impl App {
         };
         let scramble = self.scramble.take().unwrap_or_default();
         // Worked out from the scramble, so it is right whatever made it.
-        let comment = oll::identify(&scramble).map(oll::tag).unwrap_or_default();
+        let comment = cases::identify(&scramble)
+            .map(cases::tag)
+            .unwrap_or_default();
         self.solves.push(Solve {
             time_ms: elapsed.as_millis() as u64,
             penalty: Penalty::None,
@@ -782,15 +814,19 @@ impl App {
         self.solve_cases = self
             .solves
             .iter()
-            .map(|solve| oll::tagged(&solve.comment).or_else(|| oll::identify(&solve.scramble)))
+            .map(|solve| cases::tagged(&solve.comment).or_else(|| cases::identify(&solve.scramble)))
             .collect();
-        let of_cases = self
-            .solves
-            .iter()
-            .zip(&self.solve_cases)
-            .filter_map(|(solve, case)| Some(((*case)?, solve.outcome())));
-        self.oll_stats = oll::stats(of_cases);
-        if self.scramble_choice.kind == ScrambleType::Oll {
+        self.case_stats =
+            CaseSet::ALL.map(|set| {
+                let of_cases = self.solves.iter().zip(&self.solve_cases).filter_map(
+                    |(solve, case)| match *case {
+                        Some((of, number)) if of == set => Some((number, solve.outcome())),
+                        _ => None,
+                    },
+                );
+                cases::stats(set.cases().len(), of_cases)
+            });
+        if self.scramble_choice.kind.case_set().is_some() {
             self.scrambles.adjust_kind(self.scramble_kind());
         }
     }
@@ -831,7 +867,7 @@ mod tests {
         fn set_kind(&mut self, kind: &ScrambleKind) {
             self.1 = match kind {
                 ScrambleKind::Random => String::new(),
-                ScrambleKind::Oll(cases) => format!("OLL {cases:?} "),
+                ScrambleKind::Cases(set, cases) => format!("{} {cases:?} ", set.name()),
             };
         }
     }
@@ -1610,7 +1646,7 @@ mod tests {
         assert_eq!(menu(&h).tab, ScrambleType::Cube);
         h.send(press('l'));
         assert_eq!(menu(&h).tab, ScrambleType::Oll);
-        assert_eq!(menu(&h).highlighted, 0);
+        assert_eq!(menu(&h).list(CaseSet::Oll).highlighted, 0);
         h.send(press(' '));
         h.send(release(' '));
         h.send(press('j'));
@@ -1634,7 +1670,7 @@ mod tests {
         // are kept for next time.
         h.send(press('t'));
         assert_eq!(menu(&h).tab, ScrambleType::Oll);
-        assert_eq!(menu(&h).highlighted, 0);
+        assert_eq!(menu(&h).list(CaseSet::Oll).highlighted, 0);
         h.send(press('h'));
         h.send(press('t'));
         assert_eq!(choice(&h), (ScrambleType::Cube, vec![1, 3]));
@@ -1669,7 +1705,7 @@ mod tests {
         h.send(press('5'));
 
         assert_eq!(menu(&h).choice(), ScrambleChoice::default());
-        assert_eq!(menu(&h).highlighted, 0);
+        assert_eq!(menu(&h).list(CaseSet::Oll).highlighted, 0);
     }
 
     #[test]
@@ -1718,6 +1754,54 @@ mod tests {
     }
 
     #[test]
+    fn pll_cases_are_practised_as_oll_cases_are() {
+        let mut h = Harness::new(true);
+
+        // On the PLL tab, choose the first case, and the sixteenth, T.
+        for key in "tll 16 ".chars() {
+            h.send(press(key));
+        }
+        assert_eq!(menu(&h).tab, ScrambleType::Pll);
+        assert_eq!(menu(&h).list(CaseSet::Pll).highlighted, 15);
+        h.enter();
+        assert_eq!(h.app.scramble_choice.kind, ScrambleType::Pll);
+        assert_eq!(h.app.scramble_choice.pll_cases, [1, 16]);
+        assert_eq!(h.app.scramble_choice.oll_cases, [0u8; 0]);
+        let scramble = next_scramble(&mut h);
+        assert!(
+            scramble.starts_with("PLL [(1, 100), (16, 100)] scramble "),
+            "{scramble}"
+        );
+
+        // A T perm, which undoes itself, and then an Aa perm twice as slow.
+        h.app.scramble = Some("R U R' U' R' F R2 U' R' U' R U R' F' U".to_owned());
+        h.solve(ms(2000));
+        h.app.scramble = Some("R2 B2 R F R' B2 R F' R".to_owned());
+        h.solve(ms(4000));
+
+        let comments: Vec<String> = h.saved().into_iter().map(|s| s.comment).collect();
+        assert_eq!(comments, ["PLL T", "PLL Aa"]);
+        let pll = |number| Some((CaseSet::Pll, number));
+        assert_eq!(h.app.solve_cases, [pll(16), pll(1)]);
+        assert_eq!(h.app.case_stats(CaseSet::Pll)[15].best, Some(2000));
+        assert_eq!(h.app.case_stats(CaseSet::Oll)[15].solves, 0);
+        let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
+        assert!(
+            later[9].starts_with("PLL [(1, 400), (16, 100)] "),
+            "{later:?}"
+        );
+
+        // The cases are kept apart from the OLL ones, and for next time.
+        h.send(press('t'));
+        h.send(press('h'));
+        h.enter();
+        assert_eq!(h.app.scramble_choice.kind, ScrambleType::Oll);
+        assert_eq!(h.app.scramble_choice.pll_cases, [1, 16]);
+        let scramble = next_scramble(&mut h);
+        assert!(scramble.starts_with("OLL [(1, 100), "), "{scramble}");
+    }
+
+    #[test]
     fn a_solve_of_an_oll_case_is_tagged_with_it() {
         let mut h = Harness::new(true);
 
@@ -1734,8 +1818,9 @@ mod tests {
 
         let comments: Vec<String> = h.saved().into_iter().map(|s| s.comment).collect();
         assert_eq!(comments, ["", "OLL 27", "OLL 26", "OLL 26"]);
-        assert_eq!(h.app.solve_cases, [None, Some(27), Some(26), Some(26)]);
-        let stats_of = |solves, mean, best| oll::CaseStats {
+        let oll = |number| Some((CaseSet::Oll, number));
+        assert_eq!(h.app.solve_cases, [None, oll(27), oll(26), oll(26)]);
+        let stats_of = |solves, mean, best| CaseStats {
             solves,
             dnfs: 0,
             mean,
@@ -1743,9 +1828,15 @@ mod tests {
             form: mean,
             best,
         };
-        assert_eq!(h.app.oll_stats[26], stats_of(1, Some(2000), Some(2000)));
-        assert_eq!(h.app.oll_stats[25], stats_of(2, Some(4000), Some(3000)));
-        assert_eq!(h.app.oll_stats[0], oll::CaseStats::default());
+        assert_eq!(
+            h.app.case_stats(CaseSet::Oll)[26],
+            stats_of(1, Some(2000), Some(2000))
+        );
+        assert_eq!(
+            h.app.case_stats(CaseSet::Oll)[25],
+            stats_of(2, Some(4000), Some(3000))
+        );
+        assert_eq!(h.app.case_stats(CaseSet::Oll)[0], CaseStats::default());
     }
 
     #[test]
@@ -1756,8 +1847,8 @@ mod tests {
         };
         let h = Harness::with_solves(true, &[solve_of(9000), untagged]);
 
-        assert_eq!(h.app.solve_cases, [None, Some(27)]);
-        assert_eq!(h.app.oll_stats[26].mean, Some(2500));
+        assert_eq!(h.app.solve_cases, [None, Some((CaseSet::Oll, 27))]);
+        assert_eq!(h.app.case_stats(CaseSet::Oll)[26].mean, Some(2500));
     }
 
     #[test]
@@ -1816,7 +1907,7 @@ mod tests {
     #[test]
     fn typing_a_number_jumps_to_that_oll_case() {
         let mut h = Harness::new(true);
-        let highlighted = |h: &Harness| menu(h).highlighted + 1;
+        let highlighted = |h: &Harness| menu(h).list(CaseSet::Oll).highlighted + 1;
 
         h.send(press('t'));
         h.send(press('l'));

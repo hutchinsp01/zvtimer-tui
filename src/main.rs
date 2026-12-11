@@ -1,6 +1,8 @@
 mod app;
+mod cases;
 mod input;
 mod oll;
+mod pll;
 mod scramble;
 mod solve;
 mod stats;

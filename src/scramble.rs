@@ -14,7 +14,8 @@ use kewb::{CubieCube, DataTable, Move, Solver};
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 
-use crate::oll::{self, OllCase};
+use crate::cases::{Case, CaseSet};
+use crate::oll::inverse;
 
 /// The types of scramble there are to choose between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,16 +25,27 @@ pub enum ScrambleType {
     Cube,
     /// The last layer's orientation.
     Oll,
+    /// The last layer's permutation.
+    Pll,
 }
 
 impl ScrambleType {
     /// Every type, in the order they are offered.
-    pub const ALL: [Self; 2] = [Self::Cube, Self::Oll];
+    pub const ALL: [Self; 3] = [Self::Cube, Self::Oll, Self::Pll];
 
     pub fn name(self) -> &'static str {
+        match self.case_set() {
+            Some(set) => set.name(),
+            None => "3x3x3",
+        }
+    }
+
+    /// The set of cases this type's scrambles are for, if it is for cases.
+    pub fn case_set(self) -> Option<CaseSet> {
         match self {
-            Self::Cube => "3x3x3",
-            Self::Oll => "OLL",
+            Self::Cube => None,
+            Self::Oll => Some(CaseSet::Oll),
+            Self::Pll => Some(CaseSet::Pll),
         }
     }
 }
@@ -47,6 +59,25 @@ pub struct ScrambleChoice {
     /// The numbers of the OLL cases to practise, in order. None means all
     /// of them.
     pub oll_cases: Vec<u8>,
+    /// The same for the PLL cases.
+    pub pll_cases: Vec<u8>,
+}
+
+impl ScrambleChoice {
+    /// The cases of a set chosen to practise.
+    pub fn cases(&self, set: CaseSet) -> &[u8] {
+        match set {
+            CaseSet::Oll => &self.oll_cases,
+            CaseSet::Pll => &self.pll_cases,
+        }
+    }
+
+    /// The set of cases the scrambles are for, and those chosen from it,
+    /// if the scrambles are for cases.
+    pub fn practised(&self) -> Option<(CaseSet, &[u8])> {
+        let set = self.kind.case_set()?;
+        Some((set, self.cases(set)))
+    }
 }
 
 /// What a scramble should leave to be solved.
@@ -55,11 +86,11 @@ pub enum ScrambleKind {
     /// The whole cube, from a random state.
     #[default]
     Random,
-    /// Only the last layer's orientation: one of these OLL cases, picked at
-    /// random each time. Each is a case's number and its weight: a case
-    /// comes up in proportion to its share of the weights. With no cases
-    /// this is the same as `Random`.
-    Oll(Vec<(u8, u32)>),
+    /// Only the last layer: one of these cases of a set, picked at random
+    /// each time. Each is a case's number and its weight: a case comes up
+    /// in proportion to its share of the weights. With no cases this is
+    /// the same as `Random`.
+    Cases(CaseSet, Vec<(u8, u32)>),
 }
 
 /// Produces scrambles for one puzzle.
@@ -75,7 +106,7 @@ pub trait Scrambler {
 /// uniformly at random from all 43 quintillion, then find a short move
 /// sequence that reaches it. Scrambles for a case are made the same way,
 /// from states picked at random among those that have the case, keeping
-/// the shortest scramble of several.
+/// a short scramble of several.
 pub struct Cube333 {
     table: DataTable,
     kind: ScrambleKind,
@@ -98,10 +129,21 @@ impl Cube333 {
     /// A scramble for a case is never shorter than this. One that was
     /// would be an algorithm for the case done backwards, or near enough,
     /// and would give away how to solve it.
-    const OLL_MIN_MOVES: usize = 14;
+    const CASE_MIN_MOVES: usize = 14;
 
     /// A scramble for a case this short is not worth trying to better.
     const OLL_GOOD_MOVES: usize = 15;
+
+    /// How many scrambles to a PLL case are tried for one short enough.
+    const PLL_TRIES: usize = 16;
+
+    /// A scramble to a PLL case is good enough at this length, which is
+    /// the most an ordinary scramble comes to.
+    const PLL_GOOD_MOVES: usize = 21;
+
+    /// How many turns picked at random a scramble to a PLL case starts
+    /// with.
+    const PLL_LEAD: usize = 2;
 
     /// Builds the solver's lookup tables, which takes a moment.
     pub fn new() -> Self {
@@ -111,16 +153,16 @@ impl Cube333 {
         }
     }
 
-    /// The case to scramble to, if scrambles are for OLL cases: one of them
+    /// The case to scramble to, if scrambles are for cases: one of them
     /// picked at random, by weight.
-    fn pick_case(&self) -> Option<&'static OllCase> {
-        let ScrambleKind::Oll(cases) = &self.kind else {
+    fn pick_case(&self) -> Option<(CaseSet, &'static Case)> {
+        let ScrambleKind::Cases(set, cases) = &self.kind else {
             return None;
         };
         let &(number, _) = cases
             .choose_weighted(&mut rand::rng(), |&(_, weight)| weight)
             .ok()?;
-        oll::case(number)
+        Some((*set, set.case(number)?))
     }
 
     /// The moves that take a solved cube to `state`, if the solver finds
@@ -133,16 +175,16 @@ impl Cube333 {
         scramble_from_state(state, &mut solver).ok()
     }
 
-    /// A scramble to a state with this case. The solver's first answer for
-    /// a state is around 20 moves but now and then far fewer, so the
+    /// A scramble to a state with this OLL case. The solver's first answer
+    /// for a state is around 20 moves but now and then far fewer, so the
     /// shortest for several states is a good deal shorter than for one.
-    fn oll_scramble(&self, case: &OllCase) -> Vec<Move> {
+    fn oll_scramble(&self, case: &Case) -> Vec<Move> {
         let mut shortest: Option<Vec<Move>> = None;
         let mut tries = 0;
         loop {
             tries += 1;
             if let Some(moves) = self.scramble_to(oll_state(case))
-                && moves.len() >= Self::OLL_MIN_MOVES
+                && moves.len() >= Self::CASE_MIN_MOVES
                 && shortest
                     .as_ref()
                     .is_none_or(|best| moves.len() < best.len())
@@ -157,12 +199,92 @@ impl Cube333 {
             }
         }
     }
+
+    /// A scramble to this PLL case. There are only sixteen states with a
+    /// case, one for each way the top layer can be turned before and
+    /// after, and the solver always gives the same scramble to a state. So
+    /// that a case's scrambles aren't soon known by sight, each starts
+    /// with a few turns picked at random, and the solver finds the rest.
+    fn pll_scramble(&self, case: &Case) -> Vec<Move> {
+        let mut rng = rand::rng();
+        let mut shortest: Option<Vec<Move>> = None;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let lead = lead(&mut rng, Self::PLL_LEAD);
+            let turn = |rng: &mut _| TURNS_OF_U.choose(rng).copied().flatten();
+            // The state the rest of the scramble has to reach from solved
+            // is the case's with the lead undone first.
+            let mut state = inverse(&lead);
+            state.extend(turn(&mut rng));
+            state.extend(case.setup);
+            state.extend(turn(&mut rng));
+            if let Some(rest) = self.scramble_to(CubieCube::default().apply_moves(&state)) {
+                let moves = [lead, rest].concat();
+                if is_tidy(&moves)
+                    && moves.len() >= Self::CASE_MIN_MOVES
+                    && shortest
+                        .as_ref()
+                        .is_none_or(|best| moves.len() < best.len())
+                {
+                    shortest = Some(moves);
+                }
+            }
+            if let Some(moves) = &shortest
+                && (moves.len() <= Self::PLL_GOOD_MOVES || tries >= Self::PLL_TRIES)
+            {
+                return shortest.unwrap_or_default();
+            }
+        }
+    }
+}
+
+/// The top layer left alone, and each way of turning it.
+const TURNS_OF_U: [Option<Move>; 4] = [None, Some(Move::U), Some(Move::U2), Some(Move::U3)];
+
+/// Every turn of a face, the three of each face together and opposite
+/// faces next to each other.
+#[rustfmt::skip]
+const TURNS: [Move; 18] = [
+    Move::U, Move::U2, Move::U3, Move::D, Move::D2, Move::D3,
+    Move::R, Move::R2, Move::R3, Move::L, Move::L2, Move::L3,
+    Move::F, Move::F2, Move::F3, Move::B, Move::B2, Move::B3,
+];
+
+/// Which of the cube's three axes a turn is about.
+fn axis(turn: Move) -> usize {
+    TURNS.iter().position(|&other| other == turn).unwrap_or(0) / 6
+}
+
+/// This many turns picked at random, each about another axis than the
+/// last.
+fn lead(rng: &mut impl Rng, turns: usize) -> Vec<Move> {
+    let mut lead: Vec<Move> = Vec::new();
+    while lead.len() < turns {
+        let turn = TURNS[rng.random_range(0..TURNS.len())];
+        if lead.last().is_none_or(|&last| axis(last) != axis(turn)) {
+            lead.push(turn);
+        }
+    }
+    lead
+}
+
+/// Whether no turn of `moves` could be joined with one near it: none turns
+/// the same face as the one before, or as the one before that with only
+/// the opposite face turned between.
+fn is_tidy(moves: &[Move]) -> bool {
+    let pairs = moves.windows(2).all(|pair| !pair[0].is_same_layer(pair[1]));
+    let triples = moves
+        .windows(3)
+        .all(|three| !(three[0].is_same_layer(three[2]) && axis(three[0]) == axis(three[1])));
+    pairs && triples
 }
 
 impl Scrambler for Cube333 {
     fn next_scramble(&mut self) -> String {
         let moves = match self.pick_case() {
-            Some(case) => self.oll_scramble(case),
+            Some((CaseSet::Oll, case)) => self.oll_scramble(case),
+            Some((CaseSet::Pll, case)) => self.pll_scramble(case),
             None => loop {
                 if let Some(moves) = self.scramble_to(generate_random_state())
                     && moves.len() >= Self::MIN_MOVES
@@ -183,8 +305,7 @@ impl Scrambler for Cube333 {
 /// A state picked uniformly at random from those where the first two layers
 /// are solved and the last layer is this OLL case: any way round, and with
 /// its pieces in any places they could be.
-fn oll_state(case: &OllCase) -> CubieCube {
-    const TURNS_OF_U: [Option<Move>; 4] = [None, Some(Move::U), Some(Move::U2), Some(Move::U3)];
+fn oll_state(case: &Case) -> CubieCube {
     let mut rng = rand::rng();
 
     // Start with the last layer oriented and its pieces anywhere. kewb
@@ -198,7 +319,7 @@ fn oll_state(case: &OllCase) -> CubieCube {
         cube.ep.swap(4, 5);
     }
 
-    let cube = cube.apply_moves(&case.setup);
+    let cube = cube.apply_moves(case.setup);
     match TURNS_OF_U[rng.random_range(0..4)] {
         Some(turn) => cube.apply_move(turn),
         None => cube,
@@ -299,6 +420,12 @@ mod tests {
 
     use kewb::{CubieCube, Move};
 
+    use crate::cases::{
+        self,
+        CaseSet::{Oll, Pll},
+    };
+    use crate::oll;
+
     fn parse(scramble: &str) -> Vec<Move> {
         scramble
             .split(' ')
@@ -340,7 +467,7 @@ mod tests {
         let mut scrambler = Cube333::new();
 
         for case in oll::cases() {
-            scrambler.set_kind(&ScrambleKind::Oll(vec![(case.number, 1)]));
+            scrambler.set_kind(&ScrambleKind::Cases(Oll, vec![(case.number, 1)]));
             let scramble = scrambler.next_scramble();
             let moves = parse(&scramble);
             let cube = CubieCube::from(&moves);
@@ -371,7 +498,7 @@ mod tests {
     fn oll_scrambles_are_drawn_from_every_case_asked_for() {
         let mut scrambler = Cube333::new();
         // OLL 1 has every edge of the last layer flipped and OLL 27 none.
-        scrambler.set_kind(&ScrambleKind::Oll(vec![(1, 100), (27, 100)]));
+        scrambler.set_kind(&ScrambleKind::Cases(Oll, vec![(1, 100), (27, 100)]));
 
         let mut flipped_edges = Vec::new();
         for _ in 0..40 {
@@ -391,7 +518,10 @@ mod tests {
     #[test]
     fn oll_cases_come_up_in_proportion_to_their_weights() {
         let mut scrambler = Cube333::new();
-        scrambler.set_kind(&ScrambleKind::Oll(vec![(1, 100), (27, 900), (33, 0)]));
+        scrambler.set_kind(&ScrambleKind::Cases(
+            Oll,
+            vec![(1, 100), (27, 900), (33, 0)],
+        ));
 
         let mut counts = [0; oll::COUNT + 1];
         for _ in 0..150 {
@@ -406,7 +536,7 @@ mod tests {
 
     #[test]
     fn oll_states_cover_every_arrangement_of_the_last_layer() {
-        let case = oll::case(27).unwrap();
+        let case = Oll.case(27).unwrap();
         let mut seen = Vec::new();
         for _ in 0..20_000 {
             let cube = oll_state(case);
@@ -421,9 +551,52 @@ mod tests {
     }
 
     #[test]
+    fn pll_scrambles_give_the_case_asked_for() {
+        let mut scrambler = Cube333::new();
+
+        for case in Pll.cases() {
+            scrambler.set_kind(&ScrambleKind::Cases(Pll, vec![(case.number, 1)]));
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                let scramble = scrambler.next_scramble();
+                let moves = parse(&scramble);
+                // Too long to be an alg for the case done backwards.
+                assert!((14..=23).contains(&moves.len()), "length: {scramble}");
+                assert!(is_tidy(&moves), "untidy: {scramble}");
+                assert_eq!(
+                    cases::identify(&scramble),
+                    Some((Pll, case.number)),
+                    "not PLL {}: {scramble}",
+                    case.label
+                );
+                seen.push(scramble);
+            }
+            // A case's scrambles are not the same few over and over.
+            seen.sort();
+            seen.dedup();
+            assert!(seen.len() >= 6, "PLL {}: {seen:?}", case.label);
+        }
+    }
+
+    #[test]
+    fn untidy_scrambles_are_told_apart() {
+        let tidy = |scramble: &str| is_tidy(&parse(scramble));
+        assert!(tidy("R U R' D L2 R"));
+        assert!(tidy("R L U R"));
+        assert!(!tidy("R U U2 F"));
+        assert!(!tidy("R L R2 F"));
+        assert!(!tidy("F U D' U2"));
+        for _ in 0..50 {
+            let lead = lead(&mut rand::rng(), 3);
+            assert_eq!(lead.len(), 3);
+            assert!(is_tidy(&lead), "{lead:?}");
+        }
+    }
+
+    #[test]
     fn no_oll_cases_means_ordinary_scrambles() {
         let mut scrambler = Cube333::new();
-        scrambler.set_kind(&ScrambleKind::Oll(Vec::new()));
+        scrambler.set_kind(&ScrambleKind::Cases(Oll, Vec::new()));
 
         let cube = CubieCube::from(&parse(&scrambler.next_scramble()));
 
@@ -439,7 +612,9 @@ mod tests {
             self.0 += 1;
             match &self.1 {
                 ScrambleKind::Random => format!("scramble {}", self.0),
-                ScrambleKind::Oll(cases) => format!("OLL {cases:?} scramble {}", self.0),
+                ScrambleKind::Cases(set, cases) => {
+                    format!("{} {cases:?} scramble {}", set.name(), self.0)
+                }
             }
         }
 
@@ -464,7 +639,7 @@ mod tests {
         // Let the buffer fill with scrambles of the old kind.
         thread::sleep(Duration::from_millis(20));
 
-        queue.set_kind(ScrambleKind::Oll(vec![(27, 1)]));
+        queue.set_kind(ScrambleKind::Cases(Oll, vec![(27, 1)]));
         let scramble = wait_for(&queue);
         assert!(
             scramble.starts_with("OLL [(27, 1)] scramble "),
@@ -473,7 +648,7 @@ mod tests {
 
         // A kind that is only adjusted takes over once the scrambles made
         // before it have been handed out.
-        queue.adjust_kind(ScrambleKind::Oll(vec![(27, 5)]));
+        queue.adjust_kind(ScrambleKind::Cases(Oll, vec![(27, 5)]));
         let before: Vec<String> = (0..10).map(|_| wait_for(&queue)).collect();
         assert!(before[0].starts_with("OLL [(27, 1)] "), "{before:?}");
         assert!(before[9].starts_with("OLL [(27, 5)] "), "{before:?}");

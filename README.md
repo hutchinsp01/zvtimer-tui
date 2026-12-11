@@ -70,12 +70,12 @@ having forgotten to start a new session some solves ago.
 ## Scramble types
 
 `t` opens the scramble menu, which has a tab for each type of scramble:
-`3x3x3`, the whole cube, and `OLL`. `←` `→` (or `h` `l`, or `tab`) move
+`3x3x3`, the whole cube, `OLL` and `PLL`. `←` `→` (or `h` `l`, or `tab`) move
 between the tabs, `enter` uses the type whose tab is open, and `esc` closes
 the menu leaving things as they were.
 
 What is chosen belongs to the session, and is saved with it in the solves
-file: each session remembers its type and its OLL cases, and switching
+file: each session remembers its type and its OLL and PLL cases, and switching
 session switches scrambles. A new session starts with the choice of the one
 it was made from.
 
@@ -97,10 +97,28 @@ Where the last layer's pieces are makes no difference to which case a
 scramble gives, so the cube doesn't have to be solved before the next one: it
 is enough to have finished the OLL.
 
+### PLL
+
+The PLL tab lists the 21 PLL cases in the same way, by their letters. Its
+picture of a case shows the colours of the stickers round the sides of the
+top layer, held with yellow on top and green at the front.
+
+Scrambles leave the cube solved but for the last layer's pieces being in the
+places of one of the cases chosen, with the top layer turned any way before
+and after. That only allows sixteen states for a case, and the solver always
+gives the same scramble to a state, so each scramble starts with two turns
+picked at random and the solver finds the rest. It comes to about 18 moves:
+never fewer than 14, and at most 23.
+
+A turn of the top layer before the scramble doesn't change the case, so the
+top layer needn't be lined up after a solve.
+
+### Practising cases
+
 | Key                   | Action                                          |
 | --------------------- | ----------------------------------------------- |
 | `↑` `↓` / `k` `j`     | Highlight a case                                |
-| `1`–`57`              | Jump to the case with that number               |
+| `1`–`57`              | Jump to the OLL case with that number           |
 | `space`               | Choose the highlighted case, or stop choosing it |
 | `a` / `c`             | Choose every case / none                        |
 
@@ -110,13 +128,13 @@ best of them, the mean of them all, and under `last12` the mean of the latest
 
 The same stats, and the number of DNFs, are shown under the clock on the main
 screen while there is anything to show: for the cases the session's scrambles
-are for, and any others it has solves of. Many cases are put in columns, as
-many as fit.
+are for, and any others of that set it has solves of. Many cases are put in
+columns, as many as fit.
 
-A solve of a case is recorded with the case in its comment, as `OLL 27`, and
-the solve list gains a column for it. The case is worked out from the
-scramble, so the same goes for an OLL scramble that came from elsewhere, and
-a solve without the comment still counts towards its case.
+A solve of a case is recorded with the case in its comment, as `OLL 27` or
+`PLL T`, and the solve list gains a column for it. The case is worked out
+from the scramble, so the same goes for a scramble to a case that came from
+elsewhere, and a solve without the comment still counts towards its case.
 
 Both means leave DNFs out, which have a column of their own.
 
@@ -172,6 +190,8 @@ repeat interval, typically 15–45 ms.
 | `input.rs`    | Turns raw key events into "held" and "released"              |
 | `scramble.rs` | The `Scrambler` trait, the 3x3x3 scrambler, background queue |
 | `oll.rs`      | The OLL cases: algorithms, setup moves and pictures          |
+| `pll.rs`      | The PLL cases, likewise                                      |
+| `cases.rs`    | Both sets of cases: tags, per-case stats and weights         |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
