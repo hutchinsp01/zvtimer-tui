@@ -10,6 +10,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29"
 dirs = "7.0.0"
 kewb = "0.4"
+rand = "0.9"
 ratatui = "0.30"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tui-big-text = "0.8"

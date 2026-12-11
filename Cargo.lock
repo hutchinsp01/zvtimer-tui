@@ -2327,6 +2327,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "kewb",
+ "rand 0.9.5",
  "ratatui",
  "serde_json",
  "tempfile",

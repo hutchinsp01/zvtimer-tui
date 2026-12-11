@@ -11,7 +11,8 @@ use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::input::{HoldDetector, HoldEvent};
-use crate::scramble::ScrambleQueue;
+use crate::oll;
+use crate::scramble::{ScrambleKind, ScrambleQueue};
 use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
 use crate::stats::SessionStats;
 use crate::storage::{SessionId, SessionSummary, SolveFile};
@@ -62,6 +63,29 @@ pub enum NameFor {
     Rename(SessionId),
 }
 
+/// The list of OLL cases, open for choosing which to practise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OllPicker {
+    /// Index into `oll::cases()` of the highlighted case.
+    pub highlighted: usize,
+    /// Whether each case is chosen, in the same order.
+    pub chosen: [bool; oll::COUNT],
+    /// The digits of a case number being typed to jump to it.
+    typed: String,
+}
+
+impl OllPicker {
+    /// The numbers of the chosen cases, in order.
+    pub fn numbers(&self) -> Vec<u8> {
+        oll::cases()
+            .iter()
+            .zip(self.chosen)
+            .filter(|&(_, chosen)| chosen)
+            .map(|(case, _)| case.number)
+            .collect()
+    }
+}
+
 pub struct App {
     pub timer: Timer,
     /// The current session's solves, oldest first.
@@ -78,6 +102,11 @@ pub struct App {
     /// Index into `sessions` of the session highlighted in the session
     /// picker, while the picker is open.
     pub picker: Option<usize>,
+    /// The OLL cases scrambles are being generated for. With none, scrambles
+    /// are of the whole cube.
+    pub oll_cases: Vec<u8>,
+    /// The list of OLL cases, while it is open.
+    pub oll_picker: Option<OllPicker>,
     /// A question waiting for the user's answer.
     pub prompt: Option<Prompt>,
     /// Something that went wrong which the user should know about.
@@ -108,6 +137,8 @@ impl App {
             sessions: file.sessions(),
             scramble: None,
             picker: None,
+            oll_cases: Vec::new(),
+            oll_picker: None,
             prompt: None,
             error: None,
             should_quit: false,
@@ -204,6 +235,10 @@ impl App {
             self.handle_picker_key(highlighted, key);
             return;
         }
+        if let Some(picker) = self.oll_picker.take() {
+            self.handle_oll_picker_key(picker, key);
+            return;
+        }
 
         if is_start_key {
             if let Some(event) = self.hold.on_press(now) {
@@ -244,8 +279,91 @@ impl App {
                 self.picker = self.sessions.iter().position(|session| session.is_current);
             }
             KeyCode::Char('p') => self.ask_to_split(),
+            KeyCode::Char('o') => self.open_oll_picker(),
             _ => {}
         }
+    }
+
+    /// Opens the list of OLL cases with those in use chosen, on the first of
+    /// them.
+    fn open_oll_picker(&mut self) {
+        let mut chosen = [false; oll::COUNT];
+        for &number in &self.oll_cases {
+            if let Some(case) = chosen.get_mut(usize::from(number).wrapping_sub(1)) {
+                *case = true;
+            }
+        }
+        self.oll_picker = Some(OllPicker {
+            highlighted: chosen.iter().position(|&chosen| chosen).unwrap_or(0),
+            chosen,
+            typed: String::new(),
+        });
+    }
+
+    /// Handles a key while the list of OLL cases is open. The list has been
+    /// taken out of `self`, and is put back unless the key closes it.
+    fn handle_oll_picker_key(&mut self, mut picker: OllPicker, key: KeyEvent) {
+        let code = lowercase(key.code);
+        let last = oll::COUNT - 1;
+        // Anything but another digit ends a number being typed.
+        let typed = mem::take(&mut picker.typed);
+
+        match code {
+            // Moving through the list can auto-repeat; everything else acts
+            // once per press.
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.highlighted = picker.highlighted.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.highlighted = (picker.highlighted + 1).min(last);
+            }
+            _ if key.kind != KeyEventKind::Press => picker.typed = typed,
+            KeyCode::Home => picker.highlighted = 0,
+            KeyCode::End => picker.highlighted = last,
+            KeyCode::Char(' ') => {
+                picker.chosen[picker.highlighted] ^= true;
+            }
+            KeyCode::Char('a') => picker.chosen = [true; oll::COUNT],
+            KeyCode::Char('c') => picker.chosen = [false; oll::COUNT],
+            KeyCode::Char(digit @ '0'..='9') => {
+                // Carry on the number if that makes one of a case, and
+                // start another if not.
+                let case_at = |digits: &str| match digits.parse::<usize>() {
+                    Ok(number) if (1..=oll::COUNT).contains(&number) => Some(number - 1),
+                    _ => None,
+                };
+                let longer = format!("{typed}{digit}");
+                let alone = digit.to_string();
+                if let Some(index) = case_at(&longer) {
+                    picker.highlighted = index;
+                    picker.typed = longer;
+                } else if let Some(index) = case_at(&alone) {
+                    picker.highlighted = index;
+                    picker.typed = alone;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('o') => return self.use_oll_cases(picker.numbers()),
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            _ => {}
+        }
+        self.oll_picker = Some(picker);
+    }
+
+    /// Generates scrambles for these OLL cases from now on, or for the
+    /// whole cube if there are none.
+    fn use_oll_cases(&mut self, numbers: Vec<u8>) {
+        if numbers == self.oll_cases {
+            return;
+        }
+        self.oll_cases = numbers;
+        let kind = if self.oll_cases.is_empty() {
+            ScrambleKind::Random
+        } else {
+            ScrambleKind::Oll(self.oll_cases.clone())
+        };
+        self.scrambles.set_kind(kind);
+        // The scramble on screen is of the old kind.
+        self.scramble = self.scrambles.try_next();
     }
 
     /// Handles a key while the session picker is open on the row
@@ -620,12 +738,20 @@ mod tests {
     use std::thread;
     use tempfile::TempDir;
 
-    struct Numbered(u32);
+    /// Numbers its scrambles, and names the OLL cases they are for.
+    struct Numbered(u32, String);
 
     impl Scrambler for Numbered {
         fn next_scramble(&mut self) -> String {
             self.0 += 1;
-            format!("scramble {}", self.0)
+            format!("{}scramble {}", self.1, self.0)
+        }
+
+        fn set_kind(&mut self, kind: &ScrambleKind) {
+            self.1 = match kind {
+                ScrambleKind::Random => String::new(),
+                ScrambleKind::Oll(cases) => format!("OLL {cases:?} "),
+            };
         }
     }
 
@@ -679,7 +805,7 @@ mod tests {
 
         fn open(dir: TempDir, key_releases_reported: bool) -> Self {
             let (file, solves) = SolveFile::open(dir.path().join("solves.txt")).unwrap();
-            let scrambles = ScrambleQueue::spawn(|| Numbered(0));
+            let scrambles = ScrambleQueue::spawn(|| Numbered(0, String::new()));
             let app = App::new(file, solves, scrambles, ms(300), key_releases_reported);
 
             let mut harness = Self {
@@ -1375,6 +1501,92 @@ mod tests {
 
         assert_eq!(h.sessions(), ["*zvtimer (1)", "2 (1)"]);
         assert_eq!(h.times(), ["1.00"]);
+    }
+
+    #[test]
+    fn o_chooses_oll_cases_to_scramble_for() {
+        let mut h = Harness::new(true);
+        assert_eq!(h.app.scramble.as_deref(), Some("scramble 1"));
+
+        // Choose the first case, and the third.
+        h.send(press('o'));
+        assert_eq!(h.app.oll_picker.as_ref().unwrap().highlighted, 0);
+        h.send(press(' '));
+        h.send(release(' '));
+        h.send(press('j'));
+        h.send(repeat('j'));
+        h.send(press(' '));
+        assert_eq!(h.app.oll_picker.as_ref().unwrap().numbers(), [1, 3]);
+        assert!(h.app.oll_cases.is_empty(), "not in use until accepted");
+        assert_eq!(h.app.timer.state(), TimerState::Idle);
+
+        h.enter();
+        assert!(h.app.oll_picker.is_none());
+        assert_eq!(h.app.oll_cases, [1, 3]);
+        h.app.scramble = None;
+        h.wait_for_scramble();
+        let scramble = h.app.scramble.clone().unwrap();
+        assert!(scramble.starts_with("OLL [1, 3] scramble "), "{scramble}");
+
+        // The list reopens on the first chosen case. Clearing it goes back
+        // to scrambling the whole cube.
+        h.send(press('j'));
+        h.send(press('o'));
+        assert_eq!(h.app.oll_picker.as_ref().unwrap().highlighted, 0);
+        h.send(press('c'));
+        h.send(press('o'));
+        assert!(h.app.oll_cases.is_empty());
+        h.app.scramble = None;
+        h.wait_for_scramble();
+        let scramble = h.app.scramble.clone().unwrap();
+        assert!(scramble.starts_with("scramble "), "{scramble}");
+    }
+
+    #[test]
+    fn escape_leaves_the_oll_cases_as_they_were() {
+        let mut h = Harness::new(true);
+
+        h.send(press('o'));
+        h.send(press('a'));
+        assert_eq!(h.app.oll_picker.as_ref().unwrap().numbers().len(), 57);
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+
+        assert!(h.app.oll_picker.is_none());
+        assert!(h.app.oll_cases.is_empty());
+        assert_eq!(h.app.scramble.as_deref(), Some("scramble 1"));
+        assert!(!h.app.should_quit);
+    }
+
+    #[test]
+    fn typing_a_number_jumps_to_that_oll_case() {
+        let mut h = Harness::new(true);
+        let highlighted = |h: &Harness| h.app.oll_picker.as_ref().unwrap().highlighted + 1;
+
+        h.send(press('o'));
+        h.send(press('2'));
+        assert_eq!(highlighted(&h), 2);
+        h.send(press('7'));
+        assert_eq!(highlighted(&h), 27);
+        // There is no case 273, so this starts another number.
+        h.send(press('3'));
+        assert_eq!(highlighted(&h), 3);
+        h.send(press('6'));
+        assert_eq!(highlighted(&h), 36);
+        // Nor a case 360 or a case 0.
+        h.send(press('0'));
+        assert_eq!(highlighted(&h), 36);
+        // Moving ends the number.
+        h.send(press('5'));
+        h.send(press('k'));
+        h.send(press('5'));
+        assert_eq!(highlighted(&h), 5);
+
+        h.send(key(KeyCode::End, KeyEventKind::Press));
+        h.send(press('j'));
+        assert_eq!(highlighted(&h), 57);
+        h.send(key(KeyCode::Home, KeyEventKind::Press));
+        h.send(press('k'));
+        assert_eq!(highlighted(&h), 1);
     }
 
     #[test]

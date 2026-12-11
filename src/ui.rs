@@ -11,7 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Row, Table, Wrap};
 use tui_big_text::{BigText, PixelSize};
 
-use crate::app::{App, Confirm, NameFor, NamePrompt, Prompt};
+use crate::app::{App, Confirm, NameFor, NamePrompt, OllPicker, Prompt};
+use crate::oll::{self, Diagram};
 use crate::solve::{Outcome, format_ms};
 use crate::storage::SessionId;
 use crate::timer::TimerState;
@@ -22,6 +23,10 @@ const STATS_PANEL_HEIGHT: u16 = 7;
 const PICKER_WIDTH: u16 = 58;
 /// How much of a session's name fits in the title of the solve list.
 const TITLE_NAME_WIDTH: usize = 24;
+const OLL_PICKER_WIDTH: u16 = 62;
+const OLL_PICKER_HEIGHT: u16 = 18;
+/// The width of the side of the OLL list that shows the highlighted case.
+const OLL_CASE_WIDTH: u16 = 24;
 
 pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     let area = frame.area();
@@ -60,6 +65,14 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
         };
         draw_picker(frame, app, highlighted, area);
     }
+    if let Some(picker) = &app.oll_picker {
+        let area = if clock_area.width >= OLL_PICKER_WIDTH {
+            clock_area
+        } else {
+            body
+        };
+        draw_oll_picker(frame, picker, area);
+    }
 }
 
 fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
@@ -67,7 +80,12 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
         Some(scramble) => Line::from(scramble.as_str()).bold(),
         None => Line::from("generating scramble…").dim(),
     };
-    let block = Block::bordered().title(" Scramble · 3x3x3 ").title_bottom(
+    let title = match app.oll_cases.as_slice() {
+        [] => " Scramble · 3x3x3 ".to_owned(),
+        [case] => format!(" Scramble · OLL {case} "),
+        cases => format!(" Scramble · OLL · {} cases ", cases.len()),
+    };
+    let block = Block::bordered().title(title).title_bottom(
         Line::from(format!(" {} ", display_path(app.file().path())))
             .dim()
             .right_aligned(),
@@ -88,7 +106,8 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
                 None => format_ms(0),
             };
             // Space does nothing while the keyboard is busy elsewhere.
-            let hint = if app.prompt.is_some() || app.picker.is_some() {
+            let busy = app.prompt.is_some() || app.picker.is_some() || app.oll_picker.is_some();
+            let hint = if busy {
                 ""
             } else {
                 "hold space, then release to start"
@@ -314,6 +333,114 @@ fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
     frame.render_widget(table, area);
 }
 
+/// The list of OLL cases, with a picture of the highlighted one beside it,
+/// drawn over the middle of `area`.
+fn draw_oll_picker(frame: &mut Frame, picker: &OllPicker, area: Rect) {
+    let area = area.centered(
+        Constraint::Length(OLL_PICKER_WIDTH),
+        Constraint::Length(OLL_PICKER_HEIGHT),
+    );
+    let chosen = match picker.chosen.iter().filter(|&&chosen| chosen).count() {
+        0 => "none chosen: scrambling the whole cube".to_owned(),
+        count => format!("{count} chosen"),
+    };
+    let block = Block::bordered()
+        .title(" OLL cases ")
+        .title_bottom(Line::from(format!(" {chosen} ")).dim().right_aligned())
+        .padding(Padding::horizontal(1));
+    let [list_area, case_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(OLL_CASE_WIDTH)])
+            .areas(block.inner(area));
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    // Scroll to keep the highlighted row in the middle where that's
+    // possible, so the cases either side of it can be seen.
+    let visible_rows = list_area.height as usize;
+    let first_row = picker
+        .highlighted
+        .saturating_sub(visible_rows / 2)
+        .min(oll::COUNT.saturating_sub(visible_rows));
+    let rows = oll::cases()
+        .iter()
+        .enumerate()
+        .skip(first_row)
+        .take(visible_rows)
+        .map(|(index, case)| {
+            let tick = if picker.chosen[index] { "✓" } else { "" };
+            let style = if index == picker.highlighted {
+                Style::new().reversed()
+            } else {
+                Style::new()
+            };
+            Row::new([
+                Line::from(tick).green(),
+                Line::from(case.number.to_string()).right_aligned(),
+                Line::from(case.shape),
+            ])
+            .style(style)
+        });
+    let widths = [
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ];
+    frame.render_widget(Table::new(rows, widths), list_area);
+
+    let Some(case) = oll::cases().get(picker.highlighted) else {
+        return;
+    };
+    let [diagram_area, _, alg_area] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(case_area.inner(ratatui::layout::Margin::new(1, 1)));
+    frame.render_widget(
+        Paragraph::new(diagram_lines(&case.diagram)).centered(),
+        diagram_area,
+    );
+    frame.render_widget(
+        Paragraph::new(case.alg)
+            .dim()
+            .centered()
+            .wrap(Wrap { trim: true }),
+        alg_area,
+    );
+}
+
+/// A case seen from above, two columns to a sticker. The top face is solid:
+/// yellow where it is oriented and grey where it isn't. Around it, a thin
+/// yellow bar marks each sticker that should be on top but faces sideways.
+fn diagram_lines(diagram: &Diagram) -> Vec<Line<'static>> {
+    let yellow = Style::new().fg(Color::Yellow);
+    let grey = Style::new().fg(Color::DarkGray);
+
+    diagram
+        .iter()
+        .enumerate()
+        .map(|(row, cells)| {
+            let spans = cells.iter().enumerate().map(|(column, &on)| {
+                // The bars hug the face they are beside.
+                let bar = match (row, column) {
+                    (0, _) => "▄▄",
+                    (4, _) => "▀▀",
+                    (_, 0) => " █",
+                    (_, 4) => "█ ",
+                    _ => "██",
+                };
+                let on_top = (1..4).contains(&row) && (1..4).contains(&column);
+                match (on, on_top) {
+                    (true, _) => Span::styled(bar, yellow),
+                    (false, true) => Span::styled("░░", grey),
+                    (false, false) => Span::from("  "),
+                }
+            });
+            Line::from_iter(spans)
+        })
+        .collect()
+}
+
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match (&app.prompt, &app.error) {
         (Some(Prompt::Name(name)), _) => return draw_name_prompt(frame, app, name, area),
@@ -323,8 +450,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             " ↑↓ select · enter switch · n new · m merge into current · r rename · x delete · esc close",
         )
         .dim(),
+        (None, None) if app.oll_picker.is_some() => Line::from(
+            " ↑↓ select · space choose · a all · c clear · 1-57 jump · enter use · esc cancel",
+        )
+        .dim(),
         (None, None) => Line::from(
-            " ↑↓ select · 2 +2 · d DNF · x delete · n next scramble · p split · s sessions · q quit",
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · o OLL · q quit",
         )
         .dim(),
     };
@@ -818,6 +949,64 @@ mod tests {
     }
 
     #[test]
+    fn the_oll_list_shows_the_highlighted_case() {
+        let (mut app, _dir) = app_with(vec![]);
+        assert!(render(&app, 100, 30).contains("┌ Scramble · 3x3x3 ─"));
+
+        press(&mut app, "o27 ");
+        let screen = render(&app, 100, 30);
+
+        assert!(screen.contains("┌ OLL cases ─"), "{screen}");
+        assert!(screen.contains("1 chosen"), "{screen}");
+        assert!(screen.contains("✓ 27 Cross: Sune"), "{screen}");
+        assert!(screen.contains("26 Cross: Antisune"), "{screen}");
+        assert!(screen.contains("R U R' U R U2 R'"), "{screen}");
+        assert!(screen.contains("space choose · a all"), "{screen}");
+        assert!(!screen.contains("hold space"), "{screen}");
+
+        // The case's picture: its top colour is drawn in yellow.
+        let yellow = |cell: &Cell| cell.fg == Color::Yellow;
+        let mut picture = render_cells(&app, 100, 30, yellow);
+        picture.retain(|line| !line.is_empty());
+        assert_eq!(picture, ["▄▄", "███", "██████", "████", "▀▀"]);
+
+        let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
+        let highlighted = render_cells(&app, 100, 30, reversed).join("");
+        assert_eq!(highlighted, "✓ 27 Cross: Sune");
+    }
+
+    #[test]
+    fn the_scramble_is_labelled_with_the_oll_cases_in_use() {
+        let (mut app, _dir) = app_with(vec![]);
+
+        press(&mut app, "o27 \n");
+        assert!(render(&app, 100, 30).contains("┌ Scramble · OLL 27 ─"));
+
+        press(&mut app, "o1 \n");
+        assert!(render(&app, 100, 30).contains("┌ Scramble · OLL · 2 cases ─"));
+
+        press(&mut app, "oc");
+        assert!(render(&app, 100, 30).contains("none chosen: scrambling the whole cube"));
+        press(&mut app, "\n");
+        assert!(render(&app, 100, 30).contains("┌ Scramble · 3x3x3 ─"));
+    }
+
+    #[test]
+    fn the_oll_list_scrolls_to_its_ends() {
+        let (mut app, _dir) = app_with(vec![]);
+
+        press(&mut app, "o");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("│ 1 Dot"), "{screen}");
+        assert!(!screen.contains("57 Corners oriented"), "{screen}");
+
+        press(&mut app, "57");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("57 Corners oriented"), "{screen}");
+        assert!(!screen.contains("│ 1 Dot"), "{screen}");
+    }
+
+    #[test]
     fn survives_tiny_and_empty_screens() {
         let sizes = [(0, 0), (1, 1), (10, 3), (40, 8), (200, 60)];
         let (mut app, _dir) = app_with(vec![solve(12_340, Penalty::None)]);
@@ -826,7 +1015,7 @@ mod tests {
         }
 
         // With the picker open, and then a name being typed in it.
-        for keys in ["s", "n"] {
+        for keys in ["s", "n", "\no", "57"] {
             press(&mut app, keys);
             for (width, height) in sizes {
                 render(&app, width, height);

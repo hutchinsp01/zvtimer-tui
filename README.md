@@ -34,6 +34,7 @@ has to be held before the timer is armed (300 ms by default).
 | `n`                   | Skip to another scramble                        |
 | `p`                   | Split the session at the selected solve         |
 | `s`                   | Open the session picker                         |
+| `o`                   | Choose OLL cases to practise                    |
 | `q` / `ctrl-c`        | Quit                                            |
 
 ## Sessions
@@ -65,6 +66,28 @@ To split a session, select a solve and press `p` on the main screen. That
 solve and every newer one move to a new session, listed straight after the
 original, and the timer carries on in the new one. This is the way out of
 having forgotten to start a new session some solves ago.
+
+## OLL cases
+
+`o` opens the list of the 57 OLL cases, with a picture of the highlighted one
+and an algorithm that solves it. Choose one or more and the scrambles change
+to ones that leave the first two layers solved and the last layer in one of
+the chosen cases, picked at random each time, turned any way round and with
+its pieces permuted at random. The scramble is found by the same solver as a
+full one, so it doesn't give the algorithm away.
+
+| Key                   | Action                                          |
+| --------------------- | ----------------------------------------------- |
+| `↑` `↓` / `k` `j`     | Highlight a case                                |
+| `1`–`57`              | Jump to the case with that number               |
+| `space`               | Choose the highlighted case, or stop choosing it |
+| `a` / `c`             | Choose every case / none                        |
+| `enter` / `o`         | Use the chosen cases                            |
+| `esc` / `q`           | Close the list, leaving things as they were     |
+
+With no cases chosen, scrambles are of the whole cube again. The choice lasts
+until the timer is closed. Solves go to the current session whatever they
+were of, so start a session for a case set to keep its times apart.
 
 ## Solves file
 
@@ -107,6 +130,7 @@ repeat interval, typically 15–45 ms.
 | `timer.rs`    | The timer state machine: idle, holding, ready, running       |
 | `input.rs`    | Turns raw key events into "held" and "released"              |
 | `scramble.rs` | The `Scrambler` trait, the 3x3x3 scrambler, background queue |
+| `oll.rs`      | The OLL cases: algorithms, setup moves and pictures          |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
