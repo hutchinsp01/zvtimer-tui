@@ -5,14 +5,15 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Row, Table, Wrap};
 use tui_big_text::{BigText, PixelSize};
 
-use crate::app::{App, Confirm, NameFor, NamePrompt, OllPicker, Prompt};
+use crate::app::{App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
 use crate::oll::{self, Diagram};
+use crate::scramble::ScrambleType;
 use crate::solve::{Outcome, format_ms};
 use crate::storage::SessionId;
 use crate::timer::TimerState;
@@ -23,9 +24,9 @@ const STATS_PANEL_HEIGHT: u16 = 7;
 const PICKER_WIDTH: u16 = 58;
 /// How much of a session's name fits in the title of the solve list.
 const TITLE_NAME_WIDTH: usize = 24;
-const OLL_PICKER_WIDTH: u16 = 58;
-const OLL_PICKER_HEIGHT: u16 = 18;
-/// The width of the side of the OLL list that shows the highlighted case.
+const SCRAMBLE_MENU_WIDTH: u16 = 76;
+const SCRAMBLE_MENU_HEIGHT: u16 = 21;
+/// The width of the side of the OLL tab that shows the highlighted case.
 const OLL_CASE_WIDTH: u16 = 22;
 
 pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
@@ -65,13 +66,8 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
         };
         draw_picker(frame, app, highlighted, area);
     }
-    if let Some(picker) = &app.oll_picker {
-        let area = if clock_area.width >= OLL_PICKER_WIDTH {
-            clock_area
-        } else {
-            body
-        };
-        draw_oll_picker(frame, app, picker, area);
+    if let Some(menu) = &app.scramble_menu {
+        draw_scramble_menu(frame, app, menu, body);
     }
 }
 
@@ -80,10 +76,12 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
         Some(scramble) => Line::from(scramble.as_str()).bold(),
         None => Line::from("generating scramble…").dim(),
     };
-    let title = match app.oll_cases.as_slice() {
-        [] => " Scramble · 3x3x3 ".to_owned(),
-        [case] => format!(" Scramble · OLL {case} "),
-        cases => format!(" Scramble · OLL · {} cases ", cases.len()),
+    let choice = &app.scramble_choice;
+    let title = match (choice.kind, choice.oll_cases.as_slice()) {
+        (ScrambleType::Cube, _) => " Scramble · 3x3x3 ".to_owned(),
+        (ScrambleType::Oll, []) => " Scramble · OLL · every case ".to_owned(),
+        (ScrambleType::Oll, [case]) => format!(" Scramble · OLL {case} "),
+        (ScrambleType::Oll, cases) => format!(" Scramble · OLL · {} cases ", cases.len()),
     };
     let block = Block::bordered().title(title).title_bottom(
         Line::from(format!(" {} ", display_path(app.file().path())))
@@ -106,7 +104,7 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
                 None => format_ms(0),
             };
             // Space does nothing while the keyboard is busy elsewhere.
-            let busy = app.prompt.is_some() || app.picker.is_some() || app.oll_picker.is_some();
+            let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
             let hint = if busy {
                 ""
             } else {
@@ -180,11 +178,7 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(title);
     let visible_rows = block.inner(area).height.saturating_sub(1) as usize;
     // The OLL case of each solve gets a column once any solve has one.
-    let cases: Vec<Option<u8>> = app
-        .solves
-        .iter()
-        .map(|solve| oll::tagged(&solve.comment))
-        .collect();
+    let cases = &app.solve_cases;
     let show_cases = cases.iter().any(Option::is_some);
 
     // Row 0 is the newest solve. Scroll just far enough to keep the selected
@@ -198,7 +192,11 @@ fn draw_solves(frame: &mut Frame, app: &App, area: Rect) {
     let rows = (first_row..count).take(visible_rows).map(|row| {
         let index = count - 1 - row;
         // Each cell's text, and whether it was a record.
-        let case = cases[index].map(|case| case.to_string());
+        let case = cases
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|case| case.to_string());
         let mut cells = vec![
             ((index + 1).to_string(), false),
             (app.solves[index].display(), stats.single_records[index]),
@@ -351,65 +349,113 @@ fn draw_picker(frame: &mut Frame, app: &App, highlighted: usize, area: Rect) {
     frame.render_widget(table, area);
 }
 
-/// The list of OLL cases, each with the mean of its recent solves, and a
-/// picture of the highlighted one beside it, drawn over the middle of
-/// `area`.
-fn draw_oll_picker(frame: &mut Frame, app: &App, picker: &OllPicker, area: Rect) {
+/// The menu for choosing what scrambles are of, drawn over the middle of
+/// `area`: a tab for each type, and under them what the open tab has to
+/// choose from.
+fn draw_scramble_menu(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
     let area = area.centered(
-        Constraint::Length(OLL_PICKER_WIDTH),
-        Constraint::Length(OLL_PICKER_HEIGHT),
+        Constraint::Length(SCRAMBLE_MENU_WIDTH),
+        Constraint::Length(SCRAMBLE_MENU_HEIGHT),
     );
-    let chosen = match picker.chosen.iter().filter(|&&chosen| chosen).count() {
-        0 => "none chosen: scrambling the whole cube".to_owned(),
-        count => format!("{count} chosen"),
+    let note = match (menu.tab, menu.chosen.iter().filter(|&&on| on).count()) {
+        (ScrambleType::Cube, _) => String::new(),
+        (ScrambleType::Oll, 0) => " none chosen: every case comes up ".to_owned(),
+        (ScrambleType::Oll, count) => format!(" {count} chosen "),
     };
     let block = Block::bordered()
-        .title(" OLL cases ")
-        .title_bottom(Line::from(format!(" {chosen} ")).dim().right_aligned())
+        .title(" Scramble ")
+        .title_bottom(Line::from(note).dim().right_aligned())
         .padding(Padding::horizontal(1));
-    let [list_area, case_area] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(OLL_CASE_WIDTH)])
-            .areas(block.inner(area));
+    let [tabs_area, _, tab_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(block.inner(area));
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
+    let tabs = ScrambleType::ALL.into_iter().flat_map(|tab| {
+        let name = Span::from(format!(" {} ", tab.name()));
+        let name = if tab == menu.tab {
+            name.bold().reversed()
+        } else {
+            name.dim()
+        };
+        [name, Span::from(" ")]
+    });
+    frame.render_widget(Line::from_iter(tabs), tabs_area);
+
+    match menu.tab {
+        ScrambleType::Cube => frame.render_widget(
+            Paragraph::new("Scrambles of the whole cube, from a random state.").dim(),
+            tab_area,
+        ),
+        ScrambleType::Oll => draw_oll_tab(frame, app, menu, tab_area),
+    }
+}
+
+/// The list of OLL cases with how the solves of each have gone, and a
+/// picture of the highlighted one beside it.
+fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
+    let [list_area, case_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(OLL_CASE_WIDTH)]).areas(area);
+
     // Scroll to keep the highlighted row in the middle where that's
     // possible, so the cases either side of it can be seen.
-    let visible_rows = list_area.height as usize;
-    let first_row = picker
+    let visible_rows = list_area.height.saturating_sub(1) as usize;
+    let first_row = menu
         .highlighted
         .saturating_sub(visible_rows / 2)
         .min(oll::COUNT.saturating_sub(visible_rows));
+    let time = |ms: Option<u64>| ms.map(format_ms).unwrap_or_default();
     let rows = oll::cases()
         .iter()
         .enumerate()
         .skip(first_row)
         .take(visible_rows)
         .map(|(index, case)| {
-            let tick = if picker.chosen[index] { "✓" } else { "" };
-            let style = if index == picker.highlighted {
+            let tick = if menu.chosen[index] { "✓" } else { "" };
+            let style = if index == menu.highlighted {
                 Style::new().reversed()
             } else {
                 Style::new()
             };
-            let mean = app.oll_means[index].map(format_ms).unwrap_or_default();
+            let stats = app.oll_stats[index];
+            let solves = match stats.solves {
+                0 => String::new(),
+                solves => solves.to_string(),
+            };
             Row::new([
                 Line::from(tick).green(),
                 Line::from(case.number.to_string()).right_aligned(),
                 Line::from(case.shape),
-                Line::from(mean).right_aligned(),
+                Line::from(solves).right_aligned(),
+                Line::from(time(stats.mean)).right_aligned(),
+                Line::from(time(stats.best)).right_aligned(),
             ])
             .style(style)
         });
+    let header = [
+        Line::from(""),
+        Line::from("#").right_aligned(),
+        Line::from("case"),
+        Line::from("solves").right_aligned(),
+        Line::from("mean").right_aligned(),
+        Line::from("best").right_aligned(),
+    ];
     let widths = [
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Fill(1),
         Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(6),
     ];
-    frame.render_widget(Table::new(rows, widths), list_area);
+    let table = Table::new(rows, widths).header(Row::new(header).dim());
+    frame.render_widget(table, list_area);
 
-    let Some(case) = oll::cases().get(picker.highlighted) else {
+    let Some(case) = oll::cases().get(menu.highlighted) else {
         return;
     };
     let [diagram_area, _, alg_area] = Layout::vertical([
@@ -417,7 +463,7 @@ fn draw_oll_picker(frame: &mut Frame, app: &App, picker: &OllPicker, area: Rect)
         Constraint::Length(1),
         Constraint::Fill(1),
     ])
-    .areas(case_area.inner(ratatui::layout::Margin::new(1, 1)));
+    .areas(case_area.inner(Margin::new(1, 1)));
     frame.render_widget(
         Paragraph::new(diagram_lines(&case.diagram)).centered(),
         diagram_area,
@@ -472,12 +518,20 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             " ↑↓ select · enter switch · n new · m merge into current · r rename · x delete · esc close",
         )
         .dim(),
-        (None, None) if app.oll_picker.is_some() => Line::from(
-            " ↑↓ select · space choose · a all · c clear · 1-57 jump · enter use · esc cancel",
-        )
-        .dim(),
+        (None, None) if app.scramble_menu.is_some() => {
+            let on_oll_tab = app
+                .scramble_menu
+                .as_ref()
+                .is_some_and(|menu| menu.tab == ScrambleType::Oll);
+            Line::from(if on_oll_tab {
+                " ←→ type · ↑↓ case · space choose · a all · c clear · 1-57 jump · enter use · esc cancel"
+            } else {
+                " ←→ type · enter use · esc cancel"
+            })
+            .dim()
+        }
         (None, None) => Line::from(
-            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · o OLL · q quit",
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · t scramble · q quit",
         )
         .dim(),
     };
@@ -971,20 +1025,47 @@ mod tests {
     }
 
     #[test]
-    fn the_oll_list_shows_the_highlighted_case() {
+    fn the_scramble_menu_has_a_tab_for_each_type() {
         let (mut app, _dir) = app_with(vec![]);
         assert!(render(&app, 100, 30).contains("┌ Scramble · 3x3x3 ─"));
+        let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
 
-        press(&mut app, "o27 ");
+        press(&mut app, "t");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("┌ Scramble ─"), "{screen}");
+        assert!(screen.contains("│ 3x3x3 OLL"), "{screen}");
+        assert!(screen.contains("Scrambles of the whole cube"), "{screen}");
+        assert!(
+            screen.contains("←→ type · enter use · esc cancel"),
+            "{screen}"
+        );
+        assert!(!screen.contains("hold space"), "{screen}");
+        assert!(!screen.contains("Cross: Sune"), "{screen}");
+        assert_eq!(render_cells(&app, 100, 30, reversed).join(""), "3x3x3");
+
+        press(&mut app, "l");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("# case solves mean best"), "{screen}");
+        assert!(screen.contains("1 Dot"), "{screen}");
+        assert!(
+            screen.contains("none chosen: every case comes up"),
+            "{screen}"
+        );
+        assert!(screen.contains("space choose · a all"), "{screen}");
+        assert!(!screen.contains("Scrambles of the whole cube"), "{screen}");
+    }
+
+    #[test]
+    fn the_oll_tab_shows_the_highlighted_case() {
+        let (mut app, _dir) = app_with(vec![]);
+
+        press(&mut app, "tl27 ");
         let screen = render(&app, 100, 30);
 
-        assert!(screen.contains("┌ OLL cases ─"), "{screen}");
         assert!(screen.contains("1 chosen"), "{screen}");
         assert!(screen.contains("✓ 27 Cross: Sune"), "{screen}");
         assert!(screen.contains("26 Cross: Antisune"), "{screen}");
         assert!(screen.contains("R U R' U R U2 R'"), "{screen}");
-        assert!(screen.contains("space choose · a all"), "{screen}");
-        assert!(!screen.contains("hold space"), "{screen}");
 
         // The case's picture: its top colour is drawn in yellow.
         let yellow = |cell: &Cell| cell.fg == Color::Yellow;
@@ -993,58 +1074,69 @@ mod tests {
         assert_eq!(picture, ["▄▄", "███", "██████", "████", "▀▀"]);
 
         let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
-        let highlighted = render_cells(&app, 100, 30, reversed).join("");
-        assert_eq!(highlighted, "✓ 27 Cross: Sune");
+        let mut highlighted = render_cells(&app, 100, 30, reversed);
+        highlighted.retain(|line| !line.is_empty());
+        assert_eq!(highlighted, ["OLL", "✓ 27 Cross: Sune"]);
     }
 
     #[test]
-    fn solves_of_oll_cases_show_which_and_the_list_shows_their_means() {
+    fn solves_of_oll_cases_show_which_and_the_oll_tab_shows_their_stats() {
         let of_case = |time_ms, case: &str| Solve {
             comment: case.to_owned(),
             ..solve(time_ms, Penalty::None)
         };
+        // The last is from before cases were recorded: it is told by its
+        // scramble, which leaves the sune.
         let solves = vec![
             solve(61_230, Penalty::None),
             of_case(2_000, "OLL 27"),
             of_case(3_000, "OLL 27"),
             of_case(4_500, "OLL 5"),
+            Solve {
+                scramble: "R U2 R' U' R U' R'".to_owned(),
+                ..solve(1_000, Penalty::None)
+            },
         ];
         let (mut app, _dir) = app_with(solves);
 
         let screen = render(&app, 100, 30);
         assert!(screen.contains("│ # time ao5 ao12 oll │"), "{screen}");
+        assert!(screen.contains("│ 5 1.00 3.17 27 │"), "{screen}");
         assert!(screen.contains("│ 4 4.50 5 │"), "{screen}");
         assert!(screen.contains("│ 2 2.00 27 │"), "{screen}");
         assert!(screen.contains("│ 1 1:01.23 │"), "{screen}");
 
-        press(&mut app, "o27");
+        // Solves, mean and best.
+        press(&mut app, "tl27");
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("27 Cross: Sune 2.50"), "{screen}");
-        // The list is over the clock, leaving the solves in view.
-        assert!(screen.contains("│ 2 2.00 27 │"), "{screen}");
+        assert!(screen.contains("27 Cross: Sune 3 2.00 1.00"), "{screen}");
+        press(&mut app, "5");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("5 Square 1 4.50 4.50"), "{screen}");
     }
 
     #[test]
-    fn the_scramble_is_labelled_with_the_oll_cases_in_use() {
+    fn the_scramble_is_labelled_with_what_it_is_of() {
         let (mut app, _dir) = app_with(vec![]);
 
-        press(&mut app, "o27 \n");
+        press(&mut app, "tl27 \n");
         assert!(render(&app, 100, 30).contains("┌ Scramble · OLL 27 ─"));
 
-        press(&mut app, "o1 \n");
+        press(&mut app, "t1 \n");
         assert!(render(&app, 100, 30).contains("┌ Scramble · OLL · 2 cases ─"));
 
-        press(&mut app, "oc");
-        assert!(render(&app, 100, 30).contains("none chosen: scrambling the whole cube"));
-        press(&mut app, "\n");
+        press(&mut app, "tc\n");
+        assert!(render(&app, 100, 30).contains("┌ Scramble · OLL · every case ─"));
+
+        press(&mut app, "th\n");
         assert!(render(&app, 100, 30).contains("┌ Scramble · 3x3x3 ─"));
     }
 
     #[test]
-    fn the_oll_list_scrolls_to_its_ends() {
+    fn the_oll_tab_scrolls_to_its_ends() {
         let (mut app, _dir) = app_with(vec![]);
 
-        press(&mut app, "o");
+        press(&mut app, "tl");
         let screen = render(&app, 100, 30);
         assert!(screen.contains("│ 1 Dot"), "{screen}");
         assert!(!screen.contains("57 Corners oriented"), "{screen}");
@@ -1064,7 +1156,7 @@ mod tests {
         }
 
         // With the picker open, and then a name being typed in it.
-        for keys in ["s", "n", "\no", "57"] {
+        for keys in ["s", "n", "\nt", "l57"] {
             press(&mut app, keys);
             for (width, height) in sizes {
                 render(&app, width, height);

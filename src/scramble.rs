@@ -16,6 +16,39 @@ use rand::seq::{IndexedRandom, SliceRandom};
 
 use crate::oll::{self, OllCase};
 
+/// The types of scramble there are to choose between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrambleType {
+    /// The whole cube.
+    #[default]
+    Cube,
+    /// The last layer's orientation.
+    Oll,
+}
+
+impl ScrambleType {
+    /// Every type, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::Cube, Self::Oll];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cube => "3x3x3",
+            Self::Oll => "OLL",
+        }
+    }
+}
+
+/// What a session's scrambles are of: the type, and what has been chosen
+/// within each type that has a choice. That is kept while another type is
+/// in use, for going back to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrambleChoice {
+    pub kind: ScrambleType,
+    /// The numbers of the OLL cases to practise, in order. None means all
+    /// of them.
+    pub oll_cases: Vec<u8>,
+}
+
 /// What a scramble should leave to be solved.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ScrambleKind {

@@ -34,7 +34,7 @@ has to be held before the timer is armed (300 ms by default).
 | `n`                   | Skip to another scramble                        |
 | `p`                   | Split the session at the selected solve         |
 | `s`                   | Open the session picker                         |
-| `o`                   | Choose OLL cases to practise                    |
+| `t`                   | Choose what scrambles are of                    |
 | `q` / `ctrl-c`        | Quit                                            |
 
 ## Sessions
@@ -67,13 +67,25 @@ solve and every newer one move to a new session, listed straight after the
 original, and the timer carries on in the new one. This is the way out of
 having forgotten to start a new session some solves ago.
 
-## OLL cases
+## Scramble types
 
-`o` opens the list of the 57 OLL cases, with a picture of the highlighted one
-and an algorithm that solves it. Choose one or more and the scrambles change
-to ones that leave the first two layers solved and the last layer in one of
-the chosen cases, picked at random each time, turned any way round and with
-its pieces permuted at random.
+`t` opens the scramble menu, which has a tab for each type of scramble:
+`3x3x3`, the whole cube, and `OLL`. `←` `→` (or `h` `l`, or `tab`) move
+between the tabs, `enter` uses the type whose tab is open, and `esc` closes
+the menu leaving things as they were.
+
+What is chosen belongs to the session, and is saved with it in the solves
+file: each session remembers its type and its OLL cases, and switching
+session switches scrambles. A new session starts with the choice of the one
+it was made from.
+
+### OLL
+
+The OLL tab lists the 57 OLL cases, with a picture of the highlighted one and
+an algorithm that solves it. With cases chosen, scrambles leave the first two
+layers solved and the last layer in one of them, picked at random each time,
+turned any way round and with its pieces permuted at random. With none
+chosen, every case comes up.
 
 The scramble is found by the same solver as a full one, so it is nothing like
 an algorithm for the case done backwards and doesn't give away how to solve
@@ -91,23 +103,24 @@ is enough to have finished the OLL.
 | `1`–`57`              | Jump to the case with that number               |
 | `space`               | Choose the highlighted case, or stop choosing it |
 | `a` / `c`             | Choose every case / none                        |
-| `enter` / `o`         | Use the chosen cases                            |
-| `esc` / `q`           | Close the list, leaving things as they were     |
+
+Beside each case are how many solves of it there are in the session, their
+mean and the best of them.
 
 A solve of a case is recorded with the case in its comment, as `OLL 27`, and
 the solve list gains a column for it. The case is worked out from the
-scramble, so the same goes for an OLL scramble that came from elsewhere.
+scramble, so the same goes for an OLL scramble that came from elsewhere, and
+a solve without the comment still counts towards its case.
 
-The cases you are slower at come up more often. Each case has a mean, shown
-in the list, over its last 12 solves in the current session, a DNF counting as
+The cases you are slower at come up more often. Each case's mean is over its
+last 12 solves in the current session, a DNF counting as
 the slowest time any case has had. A case's chance goes with the square of
 how its mean compares with the fastest chosen case's: half as slow again
 comes up a little over twice as often, and three times as slow or worse nine
 times as often. A case with no solves yet is treated as the slowest.
 
-With no cases chosen, scrambles are of the whole cube again. The choice lasts
-until the timer is closed. Solves go to the current session whatever they
-were of, so start a session for a case set to keep its times apart.
+Solves go to the current session whatever they were of, so keep a session
+for a case set to keep its times apart.
 
 ## Solves file
 
