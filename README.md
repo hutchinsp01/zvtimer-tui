@@ -104,8 +104,9 @@ is enough to have finished the OLL.
 | `space`               | Choose the highlighted case, or stop choosing it |
 | `a` / `c`             | Choose every case / none                        |
 
-Beside each case are how many solves of it there are in the session, their
-mean and the best of them.
+Beside each case are how many solves of it there are in the session, the
+best of them, the mean of them all, and under `last12` the mean of the latest
+12, which shows how the case is going now.
 
 The same stats, and the number of DNFs, are shown under the clock on the main
 screen while there is anything to show: for the cases the session's scrambles
@@ -117,10 +118,10 @@ the solve list gains a column for it. The case is worked out from the
 scramble, so the same goes for an OLL scramble that came from elsewhere, and
 a solve without the comment still counts towards its case.
 
-The cases you are slower at come up more often. Each case's mean is over its
-last 12 solves in the current session, a DNF counting as
-the slowest time any case has had. A case's chance goes with the square of
-how its mean compares with the fastest chosen case's: half as slow again
+The cases you are slower at come up more often, going by the `last12` mean.
+In that mean a DNF counts as the slowest time any case has had, where the
+mean of everything leaves DNFs out. A case's chance goes with the square of
+how its `last12` compares with the fastest chosen case's: half as slow again
 comes up a little over twice as often, and three times as slow or worse nine
 times as often. A case with no solves yet is treated as the slowest.
 

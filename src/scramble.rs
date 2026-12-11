@@ -344,9 +344,9 @@ mod tests {
             let scramble = scrambler.next_scramble();
             let moves = parse(&scramble);
             let cube = CubieCube::from(&moves);
-            // Short enough to be worth having, and too long to be an alg
-            // for the case done backwards.
-            assert!((14..=19).contains(&moves.len()), "length: {scramble}");
+            // Too long to be an alg for the case done backwards. Usually
+            // well short of the solver's bound, though nothing promises it.
+            assert!((14..=21).contains(&moves.len()), "length: {scramble}");
 
             // Some turn of the top layer puts the case the way round its
             // alg is done from, and the alg then orients the last layer.

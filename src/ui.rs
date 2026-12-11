@@ -34,9 +34,9 @@ const CLOCK_MIN_HEIGHT: u16 = 12;
 /// The most rows of cases shown under the clock before they are put in
 /// more columns.
 const CASES_MAX_ROWS: usize = 15;
-/// The width of a column of cases: its number, solves, DNFs, best and mean,
-/// and the gap before the next column.
-const CASE_COLUMN_WIDTH: u16 = 26;
+/// The width of a column of cases: its number, solves, DNFs, best, mean
+/// and recent mean, and the gap before the next column.
+const CASE_COLUMN_WIDTH: u16 = 33;
 /// How much of a case's name is shown when there is only one column.
 const CASE_NAME_WIDTH: usize = 20;
 
@@ -409,7 +409,8 @@ impl CasesLayout {
 }
 
 /// How the solves of each case in `cases` have gone in this session: how
-/// many, how many of them DNFs, the best and the mean of the recent ones.
+/// many, how many of them DNFs, the best, the mean of them all and the mean
+/// of the latest.
 fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout, area: Rect) {
     let fit = layout.columns * layout.rows;
     let note = if fit < cases.len() {
@@ -430,13 +431,14 @@ fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout
     } else {
         0
     };
-    let entry = |number: &str, name: &str, solves: &str, dnfs: &str, best: &str, mean: &str| {
+    let entry = |number: &str, name: &str, [solves, dnfs, best, mean, recent]: [&str; 5]| {
         let name = match name_width {
             0 => String::new(),
             width => format!(" {:<width$}", truncate(name, width)),
         };
-        format!("{number:>2}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6}")
+        format!("{number:>2}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6}")
     };
+    let recent = format!("last{}", oll::RECENT);
     let count = |count: usize| match count {
         0 => String::new(),
         count => count.to_string(),
@@ -446,17 +448,21 @@ fn draw_cases(frame: &mut Frame, app: &App, cases: &[usize], layout: CasesLayout
     let width = CASE_COLUMN_WIDTH + name_width as u16;
     let columns = Layout::horizontal(vec![Constraint::Length(width); layout.columns]).split(inner);
     for (column, &column_area) in cases.chunks(layout.rows).zip(columns.iter()) {
-        let header = Line::from(entry("#", "case", "n", "dnf", "best", "mean")).dim();
+        let header = entry("#", "case", ["n", "dnf", "best", "mean", &recent]);
+        let header = Line::from(header).dim();
         let rows = column.iter().map(|&index| {
             let stats = app.oll_stats[index];
             let case = &oll::cases()[index];
             Line::from(entry(
                 &case.number.to_string(),
                 case.shape,
-                &count(stats.solves),
-                &count(stats.dnfs),
-                &time(stats.best),
-                &time(stats.mean),
+                [
+                    &count(stats.solves),
+                    &count(stats.dnfs),
+                    &time(stats.best),
+                    &time(stats.mean),
+                    &time(stats.recent),
+                ],
             ))
         });
         let lines: Vec<Line> = std::iter::once(header).chain(rows).collect();
@@ -546,8 +552,9 @@ fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
                 Line::from(case.number.to_string()).right_aligned(),
                 Line::from(case.shape),
                 Line::from(solves).right_aligned(),
-                Line::from(time(stats.mean)).right_aligned(),
                 Line::from(time(stats.best)).right_aligned(),
+                Line::from(time(stats.mean)).right_aligned(),
+                Line::from(time(stats.recent)).right_aligned(),
             ])
             .style(style)
         });
@@ -556,13 +563,15 @@ fn draw_oll_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, area: Rect) {
         Line::from("#").right_aligned(),
         Line::from("case"),
         Line::from("solves").right_aligned(),
-        Line::from("mean").right_aligned(),
         Line::from("best").right_aligned(),
+        Line::from("mean").right_aligned(),
+        Line::from(format!("last{}", oll::RECENT)).right_aligned(),
     ];
     let widths = [
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Fill(1),
+        Constraint::Length(6),
         Constraint::Length(6),
         Constraint::Length(6),
         Constraint::Length(6),
@@ -1160,7 +1169,10 @@ mod tests {
 
         press(&mut app, "l");
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("# case solves mean best"), "{screen}");
+        assert!(
+            screen.contains("# case solves best mean last12"),
+            "{screen}"
+        );
         assert!(screen.contains("1 Dot"), "{screen}");
         assert!(
             screen.contains("none chosen: every case comes up"),
@@ -1221,13 +1233,16 @@ mod tests {
         assert!(screen.contains("│ 2 2.00 27 │"), "{screen}");
         assert!(screen.contains("│ 1 1:01.23 │"), "{screen}");
 
-        // Solves, mean and best.
+        // Solves, best, mean and the mean of the latest.
         press(&mut app, "tl27");
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("27 Cross: Sune 3 2.00 1.00"), "{screen}");
+        assert!(
+            screen.contains("27 Cross: Sune 3 1.00 2.00 2.00"),
+            "{screen}"
+        );
         press(&mut app, "5");
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("5 Square 1 4.50 4.50"), "{screen}");
+        assert!(screen.contains("5 Square 1 4.50 4.50 4.50"), "{screen}");
     }
 
     #[test]
@@ -1245,13 +1260,18 @@ mod tests {
         ];
         let (mut app, _dir) = app_with(solves);
 
-        // Solves, DNFs, best and mean, the DNF counting as the slowest time.
+        // Solves, DNFs, best, mean and the mean of the latest. The DNF
+        // counts as the slowest time in the latest, and not at all in the
+        // mean of everything.
         let screen = render(&app, 100, 34);
         assert!(screen.contains("┌ OLL cases ─"), "{screen}");
-        assert!(screen.contains("│ # case n dnf best mean │"), "{screen}");
-        assert!(screen.contains("│ 5 Square 1 4.50 4.50 │"), "{screen}");
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 3.16 │"),
+            screen.contains("│ # case n dnf best mean last12 │"),
+            "{screen}"
+        );
+        assert!(screen.contains("│ 5 Square 1 4.50 4.50 4.50 │"), "{screen}");
+        assert!(
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 3.16 │"),
             "{screen}"
         );
         assert!(screen.contains("hold space"), "{screen}");
@@ -1261,7 +1281,7 @@ mod tests {
         let screen = render(&app, 100, 34);
         assert!(screen.contains("│ 26 Cross: Antisune │"), "{screen}");
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 3.16 │"),
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 3.16 │"),
             "{screen}"
         );
     }
@@ -1286,17 +1306,21 @@ mod tests {
         // Every case chosen.
         press(&mut app, "tla\n");
 
-        // Room for two columns of fifteen, then for all 57 in four.
+        // Room for one column of fifteen, then three, then all 57 in four.
         let screen = render(&app, 100, 40);
-        assert!(
-            screen.contains("│ # n dnf best mean # n dnf best mean │"),
-            "{screen}"
-        );
-        assert!(screen.contains("│ 1 16 │"), "{screen}");
-        assert!(screen.contains("│ 15 30 │"), "{screen}");
-        assert!(screen.contains("30 of 57 cases"), "{screen}");
+        assert!(screen.contains("│ 15 Knight move │"), "{screen}");
+        assert!(screen.contains("15 of 57 cases"), "{screen}");
 
         let screen = render(&app, 150, 40);
+        let header = "# n dnf best mean last12";
+        assert!(
+            screen.contains(&format!("│ {header} {header} {header} │")),
+            "{screen}"
+        );
+        assert!(screen.contains("│ 1 16 31 │"), "{screen}");
+        assert!(screen.contains("45 of 57 cases"), "{screen}");
+
+        let screen = render(&app, 180, 40);
         assert!(screen.contains("│ 1 16 31 46 │"), "{screen}");
         assert!(screen.contains("│ 12 27 42 57 │"), "{screen}");
         assert!(!screen.contains("of 57 cases"), "{screen}");
