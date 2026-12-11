@@ -86,10 +86,13 @@ pub struct CaseStats {
     pub dnfs: usize,
     /// The mean of every solve of the case that has a time.
     pub mean: Option<u64>,
-    /// The mean of the case's latest `RECENT` solves, which is what decides
-    /// how often it comes up. In it a DNF counts as the slowest time any
-    /// case has had, since it is no better than that.
+    /// The mean of those of the case's latest `RECENT` solves that have a
+    /// time, to set beside `mean`.
     pub recent: Option<u64>,
+    /// What decides how often the case comes up: the mean of its latest
+    /// `RECENT` solves with a DNF counted as the slowest time any case has
+    /// had, since it is no better than that.
+    pub form: Option<u64>,
     /// The fastest solve of the case there has been.
     pub best: Option<u64>,
 }
@@ -120,21 +123,18 @@ pub fn stats(results: impl IntoIterator<Item = (u8, Outcome)>) -> Stats {
         .max();
 
     by_case.map(|outcomes| {
-        let recent = &outcomes[outcomes.len().saturating_sub(RECENT)..];
-        let times: Vec<u64> = recent
-            .iter()
-            .filter_map(|outcome| match outcome {
-                Outcome::Time(ms) => Some(*ms),
-                Outcome::Dnf => slowest,
-            })
-            .collect();
-        let timed: Vec<u64> = outcomes
-            .iter()
-            .filter_map(|outcome| match outcome {
-                Outcome::Time(ms) => Some(*ms),
-                Outcome::Dnf => None,
-            })
-            .collect();
+        // The times of some solves, with this in place of a DNF.
+        let times = |outcomes: &[Outcome], dnf: Option<u64>| -> Vec<u64> {
+            outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    Outcome::Time(ms) => Some(*ms),
+                    Outcome::Dnf => dnf,
+                })
+                .collect()
+        };
+        let latest = &outcomes[outcomes.len().saturating_sub(RECENT)..];
+        let timed = times(&outcomes, None);
         let mean_of = |times: &[u64]| {
             let count = u64::try_from(times.len()).ok().filter(|&count| count > 0)?;
             Some(times.iter().sum::<u64>() / count)
@@ -143,7 +143,8 @@ pub fn stats(results: impl IntoIterator<Item = (u8, Outcome)>) -> Stats {
             solves: outcomes.len(),
             dnfs: outcomes.iter().filter(|&&o| o == Outcome::Dnf).count(),
             mean: mean_of(&timed),
-            recent: mean_of(&times),
+            recent: mean_of(&times(latest, None)),
+            form: mean_of(&times(latest, slowest)),
             best: timed.iter().copied().min(),
         }
     })
@@ -161,7 +162,7 @@ const MAX_WEIGHT: u32 = 900;
 /// again comes up a little over twice as often. A case that hasn't been
 /// timed yet is as likely as the slowest, until there is a time for it.
 pub fn weights(chosen: &[u8], stats: &Stats) -> Vec<(u8, u32)> {
-    let mean_of = |number: u8| stats.get(usize::from(number).wrapping_sub(1))?.recent;
+    let mean_of = |number: u8| stats.get(usize::from(number).wrapping_sub(1))?.form;
     let fastest = chosen.iter().filter_map(|&number| mean_of(number)).min();
 
     let timed: Vec<(u8, Option<u32>)> = chosen
@@ -446,23 +447,34 @@ mod tests {
         let stats = stats(results);
 
         // The first solve of case 1 is too old to count towards its recent
-        // mean. There the DNFs count as 9.00, the slowest time there has
-        // been, where the mean of everything leaves them out.
+        // mean. The means leave DNFs out. For how often a case comes up
+        // they count as 9.00, the slowest time there has been.
         let stats_of = |solves, dnfs, mean, recent, best| CaseStats {
             solves,
             dnfs,
             mean,
             recent,
+            form: recent,
             best,
         };
+        let with_form = |form, stats| CaseStats { form, ..stats };
         let all = (9000 + 11 * 2000 + 4000) / 13;
         let latest = (11 * 2000 + 4000) / 12;
         assert_eq!(
             stats[0],
             stats_of(13, 0, Some(all), Some(latest), Some(2000))
         );
-        assert_eq!(stats[1], stats_of(2, 1, Some(3000), Some(6000), Some(3000)));
-        assert_eq!(stats[2], stats_of(1, 1, None, Some(9000), None));
+        assert_eq!(
+            stats[1],
+            with_form(
+                Some(6000),
+                stats_of(2, 1, Some(3000), Some(3000), Some(3000))
+            )
+        );
+        assert_eq!(
+            stats[2],
+            with_form(Some(9000), stats_of(1, 1, None, None, None))
+        );
         assert_eq!(stats[3..], [CaseStats::default(); COUNT - 3]);
     }
 
@@ -472,6 +484,7 @@ mod tests {
         assert_eq!(stats[0].solves, 1);
         assert_eq!(stats[0].mean, None);
         assert_eq!(stats[0].recent, None);
+        assert_eq!(stats[0].form, None);
         assert_eq!(stats[0].best, None);
     }
 
@@ -479,7 +492,7 @@ mod tests {
     fn slower_cases_weigh_more() {
         let mut means = [CaseStats::default(); COUNT];
         for (case, mean) in [2000, 3000, 1000, 10_000].into_iter().enumerate() {
-            means[case].recent = Some(mean);
+            means[case].form = Some(mean);
         }
 
         // Case 3 is the fastest. Case 1 takes twice as long and case 2

@@ -1740,6 +1740,7 @@ mod tests {
             dnfs: 0,
             mean,
             recent: mean,
+            form: mean,
             best,
         };
         assert_eq!(h.app.oll_stats[26], stats_of(1, Some(2000), Some(2000)));

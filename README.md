@@ -118,10 +118,12 @@ the solve list gains a column for it. The case is worked out from the
 scramble, so the same goes for an OLL scramble that came from elsewhere, and
 a solve without the comment still counts towards its case.
 
-The cases you are slower at come up more often, going by the `last12` mean.
-In that mean a DNF counts as the slowest time any case has had, where the
-mean of everything leaves DNFs out. A case's chance goes with the square of
-how its `last12` compares with the fastest chosen case's: half as slow again
+Both means leave DNFs out, which have a column of their own.
+
+The cases you are slower at come up more often, going by the latest 12 solves
+of each. For this a DNF does count, as the slowest time any case has had, so
+a case that keeps going wrong comes up more as well. A case's chance goes
+with the square of how that figure compares with the fastest chosen case's: half as slow again
 comes up a little over twice as often, and three times as slow or worse nine
 times as often. A case with no solves yet is treated as the slowest.
 

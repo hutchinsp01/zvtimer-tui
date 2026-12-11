@@ -1260,9 +1260,8 @@ mod tests {
         ];
         let (mut app, _dir) = app_with(solves);
 
-        // Solves, DNFs, best, mean and the mean of the latest. The DNF
-        // counts as the slowest time in the latest, and not at all in the
-        // mean of everything.
+        // Solves, DNFs, best, mean and the mean of the latest. Neither
+        // mean counts the DNF.
         let screen = render(&app, 100, 34);
         assert!(screen.contains("┌ OLL cases ─"), "{screen}");
         assert!(
@@ -1271,7 +1270,7 @@ mod tests {
         );
         assert!(screen.contains("│ 5 Square 1 4.50 4.50 4.50 │"), "{screen}");
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 3.16 │"),
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 │"),
             "{screen}"
         );
         assert!(screen.contains("hold space"), "{screen}");
@@ -1281,7 +1280,7 @@ mod tests {
         let screen = render(&app, 100, 34);
         assert!(screen.contains("│ 26 Cross: Antisune │"), "{screen}");
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 3.16 │"),
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 │"),
             "{screen}"
         );
     }
