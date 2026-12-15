@@ -4,8 +4,8 @@
 //! Each case comes with an algorithm, which is also what defines it. The
 //! user can put their own in its place to be shown instead: it has to solve
 //! the case, but changes nothing else about it. A case marked as being
-//! learnt has its algorithm shown with the clock whenever a scramble is of
-//! it.
+//! learnt has its algorithm shown with the running clock whenever a
+//! scramble is of it.
 //!
 //! Both belong to the user rather than to a session, so they are kept in
 //! the file's properties, under the name a case is given in a solve's

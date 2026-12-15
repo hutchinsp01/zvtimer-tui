@@ -162,10 +162,11 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         }
     };
 
-    // The algorithm for a case being learnt goes under the hint, unless
-    // the keyboard is busy elsewhere.
-    let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
-    let help = app.help().filter(|_| !busy).map(|(case, alg)| {
+    // The algorithm for a case being learnt goes under the hint, but only
+    // once the clock is running: before that it would give away which case
+    // the scramble is of, and telling that is part of what is practised.
+    let running = app.timer.is_running();
+    let help = app.help().filter(|_| running).map(|(case, alg)| {
         Line::from(vec![
             Span::from(format!("{} · ", cases::tag(case))).dim(),
             Span::from(alg.to_owned()).yellow().bold(),
@@ -1457,11 +1458,12 @@ mod tests {
         assert!(screen.contains("R U R' U R U2' R'"), "{screen}");
         assert!(screen.contains("your alg"), "{screen}");
 
-        // Under the clock once the menu is closed, and while solving.
+        // Under the clock while solving, but not before, when it would
+        // say which case is coming.
         press(&mut app, "\n");
         app.scramble = Some("R U2 R' U' R U' R'".to_owned());
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("OLL 27 · R U R' U R U2' R'"), "{screen}");
+        assert!(!screen.contains("R U R' U R U2' R'"), "{screen}");
         let now = Instant::now();
         let space = |kind| {
             Event::Key(KeyEvent::new_with_kind(
