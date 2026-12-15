@@ -5,6 +5,7 @@ mod oll;
 mod pll;
 mod scramble;
 mod solve;
+mod stages;
 mod stats;
 mod storage;
 mod terminal;

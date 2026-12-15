@@ -18,6 +18,7 @@ use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
 use crate::scramble::ScrambleType;
 use crate::solve::{Outcome, format_ms};
+use crate::stages;
 use crate::storage::SessionId;
 use crate::timer::TimerState;
 
@@ -123,6 +124,8 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The big time readout and the hint underneath it.
 fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
+    // stages: what there is to say about them goes under the hint.
+    let mut stage_lines = Vec::new();
     let (text, style, hint) = match app.timer.state() {
         TimerState::Idle => {
             let text = match app.solves.last() {
@@ -133,6 +136,9 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
             let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
             let hint = if busy {
                 ""
+            } else if app.stages.enabled() {
+                stage_lines = stages::summary(app.file(), &app.solves);
+                "stages on · hold space, then release to start"
             } else {
                 "hold space, then release to start"
             };
@@ -146,22 +152,32 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         ),
         TimerState::Running { .. } => {
             let elapsed = app.timer.elapsed(now).unwrap_or_default();
-            (
-                format_ms(elapsed.as_millis() as u64),
-                Style::new(),
-                "any key to stop",
-            )
+            stage_lines.extend(app.stages.running_hint());
+            let hint = if stage_lines.is_empty() {
+                "any key to stop"
+            } else {
+                ""
+            };
+            (format_ms(elapsed.as_millis() as u64), Style::new(), hint)
         }
     };
 
-    let (time, time_height) = big_time(&text, style, area);
-    let [time_area, _, hint_area] = Layout::vertical([
+    let stage_height = stage_lines.len() as u16;
+    let room_for_time = Rect {
+        height: area.height.saturating_sub(stage_height),
+        ..area
+    };
+    let (time, time_height) = big_time(&text, style, room_for_time);
+    let [time_area, _, hint_area, stages_area] = Layout::vertical([
         Constraint::Length(time_height),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(stage_height),
     ])
     .flex(Flex::Center)
     .areas(area);
+    let stage_lines: Vec<Line> = stage_lines.into_iter().map(Line::from).collect();
+    frame.render_widget(Paragraph::new(stage_lines).dim().centered(), stages_area);
 
     match time {
         Some(big) => frame.render_widget(big, time_area),
@@ -741,7 +757,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             .dim()
         }
         (None, None) => Line::from(
-            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · t scramble · q quit",
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · t scramble · m stages · q quit",
         )
         .dim(),
     };

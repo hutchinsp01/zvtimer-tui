@@ -505,14 +505,36 @@ impl SolveFile {
         self.set_property("session", json!(id.0));
     }
 
-    fn property(&self, name: &str) -> Option<&Value> {
+    /// One of the settings in the current session's `opt`.
+    pub fn session_setting(&self, name: &str) -> Option<&Value> {
+        self.entry(self.current)?.get("opt")?.get(name)
+    }
+
+    /// Sets one of the settings in the current session's `opt`, or takes it
+    /// out. It is written when the file next is.
+    pub fn set_session_setting(&mut self, name: &str, value: Option<Value>) {
+        let Some(entry) = self.entry_mut(self.current) else {
+            return;
+        };
+        let opt = entry.entry("opt").or_insert_with(|| json!({}));
+        let Some(opt) = opt.as_object_mut() else {
+            return;
+        };
+        match value {
+            Some(value) => opt.insert(name.to_owned(), value),
+            None => opt.shift_remove(name),
+        };
+    }
+
+    /// One of the file's settings.
+    pub fn property(&self, name: &str) -> Option<&Value> {
         self.document.get(PROPERTIES)?.get(name)
     }
 
     /// Sets one of csTimer's settings, creating the settings if the file has
     /// none. Does nothing if the file has something else in their place,
     /// which is left alone.
-    fn set_property(&mut self, name: &str, value: Value) {
+    pub fn set_property(&mut self, name: &str, value: Value) {
         if !self.document.contains_key(PROPERTIES) {
             let properties = json!({ "sessionN": self.highest_id() });
             self.document.insert(PROPERTIES.to_owned(), properties);

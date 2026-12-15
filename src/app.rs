@@ -14,6 +14,7 @@ use crate::cases::{self, CaseId, CaseSet, CaseStats};
 use crate::input::{HoldDetector, HoldEvent};
 use crate::scramble::{ScrambleChoice, ScrambleKind, ScrambleQueue, ScrambleType};
 use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
+use crate::stages::{self, Stages};
 use crate::stats::SessionStats;
 use crate::storage::{SessionId, SessionSummary, SolveFile};
 use crate::timer::Timer;
@@ -143,6 +144,8 @@ pub struct App {
     /// Something that went wrong which the user should know about.
     pub error: Option<String>,
     pub should_quit: bool,
+    /// stages: whether this session's solves are timed in stages.
+    pub stages: Stages,
     hold: HoldDetector,
     scrambles: ScrambleQueue,
     file: SolveFile,
@@ -175,12 +178,14 @@ impl App {
             prompt: None,
             error: None,
             should_quit: false,
+            stages: Stages::default(),
             hold: HoldDetector::new(key_releases_reported),
             scrambles,
             file,
         };
         app.refresh_stats();
         app.sync_scramble_choice();
+        app.stages.sync(&app.file);
         app
     }
 
@@ -247,7 +252,9 @@ impl App {
 
         if self.timer.is_running() {
             // Any key stops the timer, which is easier to hit than space.
-            if key.kind == KeyEventKind::Press {
+            // stages: a press may only end a stage of the solve.
+            let elapsed = self.timer.elapsed(now).unwrap_or_default();
+            if key.kind == KeyEventKind::Press && self.stages.press(elapsed) {
                 self.finish_solve(now);
                 if is_start_key {
                     // Hands often rest on space after stopping. Don't let
@@ -314,6 +321,11 @@ impl App {
             }
             KeyCode::Char('p') => self.ask_to_split(),
             KeyCode::Char('t') => self.open_scramble_menu(),
+            // stages
+            KeyCode::Char('m') => {
+                self.stages.toggle(&mut self.file);
+                self.sessions_changed();
+            }
             _ => {}
         }
     }
@@ -612,12 +624,17 @@ impl App {
         let comment = cases::identify(&scramble)
             .map(cases::tag)
             .unwrap_or_default();
+        let timestamp = unix_time();
+        // stages
+        if let Some(times) = self.stages.finish(elapsed) {
+            stages::record(&mut self.file, timestamp, times);
+        }
         self.solves.push(Solve {
             time_ms: elapsed.as_millis() as u64,
             penalty: Penalty::None,
             scramble,
             comment,
-            timestamp: unix_time(),
+            timestamp,
         });
         self.selected = self.solves.len() - 1;
         self.scramble = self.scrambles.try_next();
@@ -801,6 +818,7 @@ impl App {
         }
         self.sessions = self.file.sessions();
         self.sync_scramble_choice();
+        self.stages.sync(&self.file);
         let last = self.sessions.len().saturating_sub(1);
         self.picker = self.picker.map(|highlighted| highlighted.min(last));
     }
@@ -1950,5 +1968,44 @@ mod tests {
         h.send(press('Y'));
 
         assert_eq!(h.times(), ["10.00"]);
+    }
+
+    #[test]
+    fn with_stages_on_a_solve_takes_four_presses_and_its_stages_are_saved() {
+        let mut h = Harness::new(true);
+        h.send(press('m'));
+        assert!(h.app.stages.enabled());
+
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        for stage in [4_000, 20_000, 6_000] {
+            h.advance(ms(stage));
+            h.send(press('j'));
+            assert!(h.app.timer.is_running());
+        }
+        h.advance(ms(8_000));
+        h.send(press('j'));
+
+        assert_eq!(h.times(), ["38.00"]);
+        assert_eq!(h.saved(), h.app.solves);
+        assert_eq!(
+            stages::times_of(h.app.file(), &h.app.solves[0]),
+            Some([4_000, 20_000, 6_000, 8_000])
+        );
+        // The file says so too, and that the session has stages on.
+        let (file, solves) = SolveFile::open(h.dir.path().join("solves.txt")).unwrap();
+        assert_eq!(
+            stages::times_of(&file, &solves[0]),
+            Some([4_000, 20_000, 6_000, 8_000])
+        );
+        assert_eq!(file.session_setting("zvtimerStages"), Some(&true.into()));
+
+        // Off again, one press stops the clock as it always did.
+        h.send(press('m'));
+        assert!(!h.app.stages.enabled());
+        h.solve(ms(10_000));
+        assert_eq!(h.times(), ["38.00", "10.00"]);
+        assert_eq!(stages::times_of(h.app.file(), &h.app.solves[1]), None);
     }
 }

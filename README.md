@@ -35,6 +35,7 @@ has to be held before the timer is armed (300 ms by default).
 | `p`                   | Split the session at the selected solve         |
 | `s`                   | Open the session picker                         |
 | `t`                   | Choose what scrambles are of                    |
+| `m`                   | Time this session's solves in stages, or stop   |
 | `q` / `ctrl-c`        | Quit                                            |
 
 ## Sessions
@@ -148,6 +149,23 @@ times as often. A case with no solves yet is treated as the slowest.
 Solves go to the current session whatever they were of, so keep a session
 for a case set to keep its times apart.
 
+## Stages
+
+`m` turns stages on or off for the current session. With them on a solve is
+timed in four parts: cross, F2L, OLL and PLL. Press any key as each is
+finished, and the fourth press stops the clock. The stages done so far are
+shown under the running clock, and between solves the stages of the newest
+solve are under its time, above the mean of each stage over the session.
+
+A press within half a second of the one before isn't counted, so a key held a
+moment too long can't end two stages. Reaching for the keyboard three more
+times makes a solve slower, so keep these solves in a session of their own.
+
+Stage times aren't part of a solve. They are all in the file's
+`zvtimerStageTimes` property, each under the solve's unix time, and whether a
+session has stages on is `zvtimerStages` in its `opt`. Deleting a solve
+leaves its stage times behind, where nothing reads them.
+
 ## Solves file
 
 The file is the same single-line JSON that csTimer's "Export to file"
@@ -193,6 +211,7 @@ repeat interval, typically 15–45 ms.
 | `pll.rs`      | The PLL cases, likewise                                      |
 | `cases.rs`    | Both sets of cases: tags, per-case stats and weights         |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
+| `stages.rs`   | Timing a solve in four stages, kept apart to be removable    |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
 | `terminal.rs` | Terminal setup and teardown                                  |
