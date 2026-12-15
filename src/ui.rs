@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Row, Table, Wrap};
 use tui_big_text::{BigText, PixelSize};
 
-use crate::app::{App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
+use crate::app::{AlgPrompt, App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
 use crate::cases::{self, CaseSet};
 use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
@@ -28,7 +28,7 @@ const STATS_PANEL_HEIGHT: u16 = 7;
 const PICKER_WIDTH: u16 = 58;
 /// How much of a session's name fits in the title of the solve list.
 const TITLE_NAME_WIDTH: usize = 24;
-const SCRAMBLE_MENU_WIDTH: u16 = 76;
+const SCRAMBLE_MENU_WIDTH: u16 = 78;
 const SCRAMBLE_MENU_HEIGHT: u16 = 21;
 /// The width of the side of a tab of cases that shows the highlighted one.
 const CASE_WIDTH: u16 = 22;
@@ -162,16 +162,27 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         }
     };
 
+    // The algorithm for a case being learnt goes under the hint, unless
+    // the keyboard is busy elsewhere.
+    let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
+    let help = app.help().filter(|_| !busy).map(|(case, alg)| {
+        Line::from(vec![
+            Span::from(format!("{} · ", cases::tag(case))).dim(),
+            Span::from(alg.to_owned()).yellow().bold(),
+        ])
+    });
+    let help_height = if help.is_some() { 2 } else { 0 };
     let stage_height = stage_lines.len() as u16;
     let room_for_time = Rect {
-        height: area.height.saturating_sub(stage_height),
+        height: area.height.saturating_sub(stage_height + help_height),
         ..area
     };
     let (time, time_height) = big_time(&text, style, room_for_time);
-    let [time_area, _, hint_area, stages_area] = Layout::vertical([
+    let [time_area, _, hint_area, help_area, stages_area] = Layout::vertical([
         Constraint::Length(time_height),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(help_height),
         Constraint::Length(stage_height),
     ])
     .flex(Flex::Center)
@@ -184,6 +195,11 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         None => frame.render_widget(Line::from(text).style(style).bold().centered(), time_area),
     }
     frame.render_widget(Line::from(hint).dim().centered(), hint_area);
+    if let Some(help) = help {
+        // A line's gap under the hint.
+        let [_, help_area] = Layout::vertical([Constraint::Length(1); 2]).areas(help_area);
+        frame.render_widget(help.centered(), help_area);
+    }
 }
 
 /// The time in the largest block lettering that fits `area`, and its height.
@@ -598,6 +614,11 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         .take(visible_rows)
         .map(|(index, case)| {
             let tick = if list.chosen[index] { "✓" } else { "" };
+            let learning = if app.algs.is_learning((set, case.number)) {
+                "?"
+            } else {
+                ""
+            };
             let style = if index == list.highlighted {
                 Style::new().reversed()
             } else {
@@ -610,6 +631,7 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
             };
             Row::new([
                 Line::from(tick).green(),
+                Line::from(learning).yellow(),
                 label(&case.label),
                 Line::from(case.shape),
                 Line::from(solves).right_aligned(),
@@ -621,6 +643,7 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         });
     let header = [
         Line::from(""),
+        Line::from(""),
         label("#"),
         Line::from("case"),
         Line::from("solves").right_aligned(),
@@ -629,6 +652,7 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         Line::from(format!("last{}", cases::RECENT)).right_aligned(),
     ];
     let widths = [
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Fill(1),
@@ -647,10 +671,11 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         CaseSet::Oll => oll::case(case.number).map(|case| diagram_lines(&case.diagram)),
         CaseSet::Pll => pll::case(case.number).map(|case| picture_lines(&case.picture)),
     };
-    let [diagram_area, _, alg_area] = Layout::vertical([
+    let [diagram_area, _, alg_area, note_area] = Layout::vertical([
         Constraint::Length(5),
         Constraint::Length(1),
         Constraint::Fill(1),
+        Constraint::Length(2),
     ])
     .areas(case_area.inner(Margin::new(1, 1)));
     frame.render_widget(
@@ -658,11 +683,21 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         diagram_area,
     );
     frame.render_widget(
-        Paragraph::new(case.alg)
+        Paragraph::new(app.algs.alg((set, case.number)))
             .dim()
             .centered()
             .wrap(Wrap { trim: true }),
         alg_area,
+    );
+    let own = app.algs.own((set, case.number)).map(|_| "your alg");
+    let learning = app
+        .algs
+        .is_learning((set, case.number))
+        .then_some("learning: alg shown");
+    let notes = [own, learning].into_iter().flatten().map(Line::from);
+    frame.render_widget(
+        Paragraph::new(Vec::from_iter(notes)).yellow().centered(),
+        note_area,
     );
 }
 
@@ -737,6 +772,7 @@ fn picture_lines(picture: &Picture) -> Vec<Line<'static>> {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match (&app.prompt, &app.error) {
         (Some(Prompt::Name(name)), _) => return draw_name_prompt(frame, app, name, area),
+        (Some(Prompt::Alg(alg)), _) => return draw_alg_prompt(frame, alg, area),
         (Some(Prompt::Confirm(action)), _) => Line::from(question(app, *action)).yellow(),
         (None, Some(error)) => Line::from(format!(" {error}")).red(),
         (None, None) if app.picker.is_some() => Line::from(
@@ -747,10 +783,10 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             let tab = app.scramble_menu.as_ref().map(|menu| menu.tab);
             Line::from(match tab.and_then(ScrambleType::case_set) {
                 Some(CaseSet::Oll) => {
-                    " ←→ type · ↑↓ case · space choose · a all · c clear · 1-57 jump · enter use · esc cancel"
+                    " ←→ type · ↑↓ case · space pick · a all · c clear · 1-57 jump · e alg · ? learn · enter use · esc cancel"
                 }
                 Some(CaseSet::Pll) => {
-                    " ←→ type · ↑↓ case · space choose · a all · c clear · enter use · esc cancel"
+                    " ←→ type · ↑↓ case · space pick · a all · c clear · e alg · ? learn · enter use · esc cancel"
                 }
                 None => " ←→ type · enter use · esc cancel",
             })
@@ -844,6 +880,32 @@ fn draw_name_prompt(frame: &mut Frame, app: &App, name: &NamePrompt, area: Rect)
     }
 }
 
+/// The user's algorithm for a case being typed, with the cursor after it.
+/// Until something is typed, the algorithm the case comes with is shown in
+/// its place, which is what enter will go back to.
+fn draw_alg_prompt(frame: &mut Frame, alg: &AlgPrompt, area: Rect) {
+    let (set, number) = alg.case;
+    let label = Span::from(format!(" Your alg for {}: ", cases::tag(alg.case))).yellow();
+    let typed = Span::from(alg.input.as_str()).bold();
+    let cursor = area
+        .x
+        .saturating_add((label.width() + typed.width()) as u16);
+
+    let mut spans = vec![label, typed];
+    if alg.input.is_empty() {
+        let built_in = set.case(number).map_or("", |case| case.alg);
+        spans.push(Span::from(built_in).dim());
+    }
+    spans.push(match &alg.problem {
+        Some(problem) => Span::from(format!("   {problem}")).red(),
+        None => Span::from("   enter to accept · esc to cancel").dim(),
+    });
+    frame.render_widget(Line::from(spans), area);
+    if cursor < area.right() && area.height > 0 {
+        frame.set_cursor_position((cursor, area.y));
+    }
+}
+
 /// The local date of a Unix time, as in `8 Dec 2026`.
 fn format_date(timestamp: i64) -> String {
     match DateTime::from_timestamp(timestamp, 0) {
@@ -879,7 +941,7 @@ mod tests {
     use crate::scramble::{ScrambleQueue, Scrambler};
     use crate::solve::{Penalty, Solve};
     use crate::storage::SolveFile;
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Cell;
@@ -1280,7 +1342,7 @@ mod tests {
             screen.contains("none chosen: every case comes up"),
             "{screen}"
         );
-        assert!(screen.contains("space choose · a all"), "{screen}");
+        assert!(screen.contains("space pick · a all"), "{screen}");
         assert!(!screen.contains("Scrambles of the whole cube"), "{screen}");
     }
 
@@ -1360,6 +1422,70 @@ mod tests {
         );
         assert!(screen.contains("│ # time ao5 ao12 pll │"), "{screen}");
         assert!(screen.contains("│ 1 2.50 T │"), "{screen}");
+    }
+
+    #[test]
+    fn a_case_being_learnt_has_its_algorithm_shown_with_the_clock() {
+        let (mut app, _dir) = app_with(vec![]);
+        // The antisune's algorithm leaves the sune.
+        app.scramble = Some("R U2 R' U' R U' R'".to_owned());
+        let screen = render(&app, 100, 30);
+        assert!(!screen.contains("OLL 27"), "{screen}");
+
+        // Marked on the OLL tab, where its own algorithm is typed in.
+        press(&mut app, "tl27?");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("? 27 Cross: Sune"), "{screen}");
+        assert!(screen.contains("learning: alg shown"), "{screen}");
+        assert!(screen.contains("e alg · ? learn"), "{screen}");
+        assert!(!screen.contains("your alg"), "{screen}");
+
+        press(&mut app, "e");
+        let screen = render(&app, 100, 30);
+        assert!(
+            screen.contains("Your alg for OLL 27: R U R' U R U2 R' enter to accept"),
+            "{screen}"
+        );
+        press(&mut app, "R U R'\n");
+        let screen = render(&app, 100, 30);
+        assert!(
+            screen.contains("Your alg for OLL 27: R U R' that doesn't solve OLL 27"),
+            "{screen}"
+        );
+        press(&mut app, " U R U2' R'\n");
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("R U R' U R U2' R'"), "{screen}");
+        assert!(screen.contains("your alg"), "{screen}");
+
+        // Under the clock once the menu is closed, and while solving.
+        press(&mut app, "\n");
+        app.scramble = Some("R U2 R' U' R U' R'".to_owned());
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("OLL 27 · R U R' U R U2' R'"), "{screen}");
+        let now = Instant::now();
+        let space = |kind| {
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                kind,
+            ))
+        };
+        app.handle_event(space(KeyEventKind::Press), now);
+        app.tick(now + Duration::from_millis(400));
+        app.handle_event(
+            space(KeyEventKind::Release),
+            now + Duration::from_millis(400),
+        );
+        assert!(app.timer.is_running());
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("OLL 27 · R U R' U R U2' R'"), "{screen}");
+        assert!(!screen.contains("Scramble"), "{screen}");
+
+        // Not for a scramble of another case.
+        app.handle_event(space(KeyEventKind::Press), now + Duration::from_millis(900));
+        app.scramble = Some("U2 R U R' U R U2 R'".to_owned());
+        let screen = render(&app, 100, 30);
+        assert!(!screen.contains("OLL 2"), "{screen}");
     }
 
     #[test]

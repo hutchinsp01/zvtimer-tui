@@ -1,3 +1,4 @@
+mod algs;
 mod app;
 mod cases;
 mod input;

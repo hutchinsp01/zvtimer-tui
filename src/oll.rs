@@ -169,22 +169,29 @@ const Z: [usize; 4] = [U, L, D, R];
 /// keeping track of where each face has got to, as if the centres never
 /// moved.
 ///
-/// Panics on notation it doesn't know: algorithms are constants of this
-/// program, not something the user types.
-pub fn face_turns(alg: &str) -> Vec<Move> {
+/// Brackets round a group of turns are ignored, and a wide turn can be
+/// written `Rw` as well as `r`. Says which turn it is if there is one it
+/// doesn't know.
+pub fn parse_turns(alg: &str) -> Result<Vec<Move>, String> {
     // Which fixed face is currently where each face is named from.
     let mut frame = [U, R, F, D, L, B];
     let mut turns = Vec::new();
 
+    let alg = alg.replace(['(', ')', '[', ']'], " ");
     for token in alg.split_whitespace() {
+        let unknown = || format!("unknown turn {token}");
         let mut letters = token.chars();
-        let letter = letters.next().expect("tokens are not empty");
+        let mut letter = letters.next().expect("tokens are not empty");
+        if letters.as_str().starts_with('w') && FACES.contains(letter) {
+            letter = letter.to_ascii_lowercase();
+            letters.next();
+        }
         // Quarter turns clockwise, and the same number anticlockwise.
         let (by, back) = match letters.as_str() {
             "" => (1, 3),
             "2" | "2'" => (2, 2),
             "'" => (3, 1),
-            _ => panic!("unknown turn {token}"),
+            _ => return Err(unknown()),
         };
 
         let mut turn = |frame: &[usize; 6], face: usize, by: usize| {
@@ -228,14 +235,19 @@ pub fn face_turns(alg: &str) -> Vec<Move> {
                 rotate(&mut frame, Z, by);
             }
             face => {
-                let face = FACES
-                    .find(face)
-                    .unwrap_or_else(|| panic!("unknown turn {token}"));
+                let face = FACES.find(face).ok_or_else(unknown)?;
                 turn(&frame, face, by);
             }
         }
     }
-    turns
+    Ok(turns)
+}
+
+/// The same for an algorithm that is one of this program's constants.
+///
+/// Panics on notation it doesn't know.
+pub fn face_turns(alg: &str) -> Vec<Move> {
+    parse_turns(alg).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// The moves that undo `moves`.

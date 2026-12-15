@@ -10,6 +10,7 @@ use anyhow::Result;
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::algs::{self, Algs};
 use crate::cases::{self, CaseId, CaseSet, CaseStats};
 use crate::input::{HoldDetector, HoldEvent};
 use crate::scramble::{ScrambleChoice, ScrambleKind, ScrambleQueue, ScrambleType};
@@ -31,6 +32,17 @@ pub enum Prompt {
     Confirm(Confirm),
     /// What a session should be called. Answered by typing a name.
     Name(NamePrompt),
+    /// What the user's algorithm for a case is. Answered by typing it.
+    Alg(AlgPrompt),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlgPrompt {
+    pub case: CaseId,
+    /// What has been typed so far.
+    pub input: String,
+    /// What is wrong with what was typed, if it has been turned down.
+    pub problem: Option<String>,
 }
 
 /// Something that is only done once the user has said yes to it.
@@ -103,6 +115,13 @@ impl ScrambleMenu {
         &self.lists[set.index()]
     }
 
+    /// The case highlighted on the open tab, if it is a tab of cases.
+    pub fn highlighted_case(&self) -> Option<CaseId> {
+        let set = self.tab.case_set()?;
+        let case = set.cases().get(self.list(set).highlighted)?;
+        Some((set, case.number))
+    }
+
     /// What the menu would have scrambles be of if it were accepted now.
     pub fn choice(&self) -> ScrambleChoice {
         ScrambleChoice {
@@ -139,6 +158,8 @@ pub struct App {
     case_stats: [Vec<CaseStats>; 2],
     /// The menu for choosing what scrambles are of, while it is open.
     pub scramble_menu: Option<ScrambleMenu>,
+    /// The user's own algorithms, and the cases they are learning.
+    pub algs: Algs,
     /// A question waiting for the user's answer.
     pub prompt: Option<Prompt>,
     /// Something that went wrong which the user should know about.
@@ -175,6 +196,7 @@ impl App {
             solve_cases: Vec::new(),
             case_stats: CaseSet::ALL.map(|set| vec![CaseStats::default(); set.cases().len()]),
             scramble_menu: None,
+            algs: Algs::load(&file),
             prompt: None,
             error: None,
             should_quit: false,
@@ -336,6 +358,12 @@ impl App {
         &self.case_stats[set.index()]
     }
 
+    /// The case the scramble on screen is of and the algorithm for it, if
+    /// it is of a case being learnt.
+    pub fn help(&self) -> Option<(CaseId, &str)> {
+        self.algs.help(self.scramble.as_deref()?)
+    }
+
     /// Opens the scramble menu on the type in use, with the session's
     /// cases chosen on each tab and the first of them highlighted.
     fn open_scramble_menu(&mut self) {
@@ -378,6 +406,19 @@ impl App {
             }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab if pressed => {
                 menu.tab = tabs[(tab + tabs.len() - 1) % tabs.len()];
+            }
+            KeyCode::Char('e') if pressed && menu.highlighted_case().is_some() => {
+                let case = menu.highlighted_case().expect("just checked");
+                self.prompt = Some(Prompt::Alg(AlgPrompt {
+                    case,
+                    input: self.algs.own(case).unwrap_or_default().to_owned(),
+                    problem: None,
+                }));
+            }
+            KeyCode::Char('?') if pressed && menu.highlighted_case().is_some() => {
+                let case = menu.highlighted_case().expect("just checked");
+                self.algs.toggle_learning(&mut self.file, case);
+                self.sessions_changed();
             }
             _ => {
                 if let Some(set) = menu.tab.case_set() {
@@ -527,6 +568,7 @@ impl App {
     fn answer_prompt(&mut self, prompt: Prompt, key: KeyEvent) {
         let action = match prompt {
             Prompt::Name(name) => return self.edit_name(name, key),
+            Prompt::Alg(alg) => return self.edit_alg(alg, key),
             Prompt::Confirm(action) => action,
         };
 
@@ -579,6 +621,40 @@ impl App {
             _ => {}
         }
         self.prompt = Some(Prompt::Name(name));
+    }
+
+    /// Handles a key while an algorithm is being typed.
+    fn edit_alg(&mut self, mut alg: AlgPrompt, key: KeyEvent) {
+        let pressed = key.kind == KeyEventKind::Press;
+        let is_shortcut = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
+        match key.code {
+            KeyCode::Esc if pressed => return,
+            KeyCode::Enter if pressed => {
+                match self.algs.set(&mut self.file, alg.case, &alg.input) {
+                    Ok(()) => return self.sessions_changed(),
+                    Err(problem) => alg.problem = Some(problem),
+                }
+            }
+            KeyCode::Backspace => {
+                alg.input.pop();
+                alg.problem = None;
+            }
+            KeyCode::Char('u') if pressed && key.modifiers.contains(KeyModifiers::CONTROL) => {
+                alg.input.clear();
+                alg.problem = None;
+            }
+            KeyCode::Char(c) if pressed && !is_shortcut => {
+                if alg.input.chars().count() < algs::MAX_LENGTH {
+                    alg.input.push(c);
+                }
+                alg.problem = None;
+            }
+            _ => {}
+        }
+        self.prompt = Some(Prompt::Alg(alg));
     }
 
     fn name_chosen(&mut self, purpose: NameFor, name: &str) {

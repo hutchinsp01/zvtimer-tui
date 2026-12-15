@@ -122,6 +122,8 @@ top layer needn't be lined up after a solve.
 | `1`–`57`              | Jump to the OLL case with that number           |
 | `space`               | Choose the highlighted case, or stop choosing it |
 | `a` / `c`             | Choose every case / none                        |
+| `e`                   | Type your own algorithm for the highlighted case |
+| `?`                   | Mark the highlighted case as being learnt, or stop |
 
 Beside each case are how many solves of it there are in the session, the
 best of them, the mean of them all, and under `last12` the mean of the latest
@@ -148,6 +150,23 @@ times as often. A case with no solves yet is treated as the slowest.
 
 Solves go to the current session whatever they were of, so keep a session
 for a case set to keep its times apart.
+
+### Your own algorithms, and cases being learnt
+
+Each case is shown with an algorithm that solves it. Press `e` on a case to
+type the one you use instead: brackets, wide turns (`r` or `Rw`), slices and
+rotations are all understood. It is only kept if it solves the case, from
+any side, so a slip in typing it is caught. Enter with nothing typed goes
+back to the algorithm the case came with.
+
+Press `?` on a case you are still learning. Whenever a scramble is of a case
+marked that way, its algorithm is shown under the clock, before and during
+the solve. Cases that aren't marked show nothing, so they are still recalled
+from memory.
+
+Both are yours rather than a session's: they are saved in the solves file as
+soon as they are changed, whether or not the menu is then cancelled, and
+apply in every session.
 
 ## Stages
 
@@ -207,6 +226,7 @@ repeat interval, typically 15–45 ms.
 | `timer.rs`    | The timer state machine: idle, holding, ready, running       |
 | `input.rs`    | Turns raw key events into "held" and "released"              |
 | `scramble.rs` | The `Scrambler` trait, the 3x3x3 scrambler, background queue |
+| `algs.rs`     | Your own algorithms, and the cases being learnt              |
 | `oll.rs`      | The OLL cases: algorithms, setup moves and pictures          |
 | `pll.rs`      | The PLL cases, likewise                                      |
 | `cases.rs`    | Both sets of cases: tags, per-case stats and weights         |
