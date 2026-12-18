@@ -38,11 +38,12 @@ const CLOCK_MIN_HEIGHT: u16 = 12;
 /// The most rows of cases shown under the clock before they are put in
 /// more columns, if there is the width for those.
 const CASES_MAX_ROWS: usize = 15;
-/// The width of a column of cases: its number, solves, DNFs, best, mean
-/// and recent mean, and the gap before the next column.
-const CASE_COLUMN_WIDTH: u16 = 33;
+/// The width of a column of cases: its number, solves, DNFs, best, mean,
+/// recent mean and how well it is remembered, and the gap before the next
+/// column.
+const CASE_COLUMN_WIDTH: u16 = 38;
 /// How much of a case's name is shown when there is only one column.
-const CASE_NAME_WIDTH: usize = 20;
+const CASE_NAME_WIDTH: usize = 18;
 /// The orange of a cube's stickers, which terminals have no name for.
 const ORANGE: Color = Color::Indexed(208);
 
@@ -467,8 +468,8 @@ impl CasesLayout {
 }
 
 /// How the solves of each case in `cases` have gone in this session: how
-/// many, how many of them DNFs, the best, the mean of them all and the mean
-/// of the latest.
+/// many, how many of them DNFs, the best, the mean of them all, the mean of
+/// the latest, and the chance the case would be remembered now.
 fn draw_cases(
     frame: &mut Frame,
     app: &App,
@@ -496,7 +497,9 @@ fn draw_cases(
     } else {
         0
     };
-    let entry = |number: &str, name: &str, [solves, dnfs, best, mean, recent]: [&str; 5]| {
+    let entry = |number: &str,
+                 name: &str,
+                 [solves, dnfs, best, mean, recent, recall]: [&str; 6]| {
         let name = match name_width {
             0 => String::new(),
             width => format!(" {:<width$}", truncate(name, width)),
@@ -506,7 +509,7 @@ fn draw_cases(
             CaseSet::Oll => format!("{number:>2}"),
             CaseSet::Pll => format!("{number:<2}"),
         };
-        format!("{number}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6}")
+        format!("{number}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6} {recall:>4}")
     };
     let recent = format!("last{}", cases::RECENT);
     let count = |count: usize| match count {
@@ -514,11 +517,15 @@ fn draw_cases(
         count => count.to_string(),
     };
     let time = |ms: Option<u64>| ms.map(format_ms).unwrap_or_default();
+    let recall = |case| match app.case_recall(case) {
+        Some(recall) => format!("{:.0}%", recall * 100.0),
+        None => String::new(),
+    };
 
     let width = CASE_COLUMN_WIDTH + name_width as u16;
     let columns = Layout::horizontal(vec![Constraint::Length(width); layout.columns]).split(inner);
     for (column, &column_area) in cases.chunks(layout.rows).zip(columns.iter()) {
-        let header = entry("#", "case", ["n", "dnf", "best", "mean", &recent]);
+        let header = entry("#", "case", ["n", "dnf", "best", "mean", &recent, "mem"]);
         let header = Line::from(header).dim();
         let rows = column.iter().map(|&index| {
             let stats = app.case_stats(set)[index];
@@ -532,6 +539,7 @@ fn draw_cases(
                     &time(stats.best),
                     &time(stats.mean),
                     &time(stats.recent),
+                    &recall((set, case.number)),
                 ],
             ))
         });
@@ -1418,7 +1426,7 @@ mod tests {
         assert!(screen.contains("┌ Scramble · PLL T ─"), "{screen}");
         assert!(screen.contains("┌ PLL cases ─"), "{screen}");
         assert!(
-            screen.contains("│ T Adjacent swap 1 2.50 2.50 2.50 │"),
+            screen.contains("│ T Adjacent swap 1 2.50 2.50 2.50 1% │"),
             "{screen}"
         );
         assert!(screen.contains("│ # time ao5 ao12 pll │"), "{screen}");
@@ -1559,17 +1567,22 @@ mod tests {
         ];
         let (mut app, _dir) = app_with(solves);
 
-        // Solves, DNFs, best, mean and the mean of the latest. Neither
-        // mean counts the DNF.
+        // Solves, DNFs, best, mean, the mean of the latest and the chance
+        // the case is remembered. Neither mean counts the DNF.
         let screen = render(&app, 100, 34);
         assert!(screen.contains("┌ OLL cases ─"), "{screen}");
         assert!(
-            screen.contains("│ # case n dnf best mean last12 │"),
+            screen.contains("│ # case n dnf best mean last12 mem │"),
             "{screen}"
         );
-        assert!(screen.contains("│ 5 Square 1 4.50 4.50 4.50 │"), "{screen}");
+        // The solves are from long ago, so the cases are taken to be
+        // forgotten.
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 │"),
+            screen.contains("│ 5 Square 1 4.50 4.50 4.50 1% │"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 0% │"),
             "{screen}"
         );
         assert!(screen.contains("hold space"), "{screen}");
@@ -1579,7 +1592,7 @@ mod tests {
         let screen = render(&app, 100, 34);
         assert!(screen.contains("│ 26 Cross: Antisune │"), "{screen}");
         assert!(
-            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 │"),
+            screen.contains("│ 27 Cross: Sune 3 1 2.00 2.50 2.50 0% │"),
             "{screen}"
         );
     }
@@ -1610,8 +1623,8 @@ mod tests {
         assert!(screen.contains("│ 20 Dot │"), "{screen}");
         assert!(screen.contains("20 of 57 cases"), "{screen}");
 
-        let screen = render(&app, 150, 40);
-        let header = "# n dnf best mean last12";
+        let screen = render(&app, 160, 40);
+        let header = "# n dnf best mean last12 mem";
         assert!(
             screen.contains(&format!("│ {header} {header} {header} │")),
             "{screen}"
@@ -1620,7 +1633,7 @@ mod tests {
         assert!(screen.contains("│ 19 38 57 │"), "{screen}");
         assert!(!screen.contains("of 57 cases"), "{screen}");
 
-        let screen = render(&app, 180, 40);
+        let screen = render(&app, 200, 40);
         assert!(screen.contains("│ 1 16 31 46 │"), "{screen}");
         assert!(screen.contains("│ 12 27 42 57 │"), "{screen}");
         assert!(!screen.contains("of 57 cases"), "{screen}");

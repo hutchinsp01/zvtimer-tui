@@ -127,7 +127,8 @@ top layer needn't be lined up after a solve.
 
 Beside each case are how many solves of it there are in the session, the
 best of them, the mean of them all, and under `last12` the mean of the latest
-12, which shows how the case is going now.
+12, which shows how the case is going now. Under the clock there is also
+`mem`, the chance you would remember the case if it came up now.
 
 The same stats, and the number of DNFs, are shown under the clock on the main
 screen while there is anything to show: for the cases the session's scrambles
@@ -147,6 +148,20 @@ a case that keeps going wrong comes up more as well. A case's chance goes
 with the square of how that figure compares with the fastest chosen case's: half as slow again
 comes up a little over twice as often, and three times as slow or worse nine
 times as often. A case with no solves yet is treated as the slowest.
+
+The cases you are likelier to have forgotten come up more often as well. Each
+case has a memory, kept the way Anki schedules its cards (FSRS) but counted in
+solves of the set rather than days: a case solved cleanly is taken to be
+remembered for about 15 more solves, and each time it is remembered after a
+gap that stretches, by more the nearer it was to forgotten. Solving it again
+straight away adds little. A DNF, or a solve twice as slow as the case
+usually is, cuts the memory back so the case returns within 20 solves; one
+that is 1.3 times as slow counts as remembered, but only just. A day without
+solving counts as 30 solves, so after a break the cases longest unseen come
+first. A case that is well remembered keeps as little as a sixteenth of the
+weight its times give it, and one with no solves yet keeps it all. The
+numbers behind this are constants at the top of the memory model in
+`cases.rs`.
 
 Solves go to the current session whatever they were of, so keep a session
 for a case set to keep its times apart.
@@ -229,7 +244,7 @@ repeat interval, typically 15–45 ms.
 | `algs.rs`     | Your own algorithms, and the cases being learnt              |
 | `oll.rs`      | The OLL cases: algorithms, setup moves and pictures          |
 | `pll.rs`      | The PLL cases, likewise                                      |
-| `cases.rs`    | Both sets of cases: tags, per-case stats and weights         |
+| `cases.rs`    | Both sets of cases: tags, stats, memories and weights       |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
 | `stages.rs`   | Timing a solve in four stages, kept apart to be removable    |
 | `app.rs`      | Application state, key handling, prompts and the picker      |

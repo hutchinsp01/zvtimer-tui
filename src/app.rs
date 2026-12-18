@@ -11,7 +11,7 @@ use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::algs::{self, Algs};
-use crate::cases::{self, CaseId, CaseSet, CaseStats};
+use crate::cases::{self, CaseId, CaseSet, CaseStats, Memories};
 use crate::input::{HoldDetector, HoldEvent};
 use crate::scramble::{ScrambleChoice, ScrambleKind, ScrambleQueue, ScrambleType};
 use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
@@ -156,6 +156,9 @@ pub struct App {
     /// which decides how often each comes up. The sets are in the order of
     /// `CaseSet::ALL`.
     case_stats: [Vec<CaseStats>; 2],
+    /// How well the cases of each set are remembered, going by the
+    /// session's solves.
+    case_memories: [Memories; 2],
     /// The menu for choosing what scrambles are of, while it is open.
     pub scramble_menu: Option<ScrambleMenu>,
     /// The user's own algorithms, and the cases they are learning.
@@ -195,6 +198,7 @@ impl App {
             scramble_choice: ScrambleChoice::default(),
             solve_cases: Vec::new(),
             case_stats: CaseSet::ALL.map(|set| vec![CaseStats::default(); set.cases().len()]),
+            case_memories: Default::default(),
             scramble_menu: None,
             algs: Algs::load(&file),
             prompt: None,
@@ -356,6 +360,12 @@ impl App {
     /// order of the cases' numbers.
     pub fn case_stats(&self, set: CaseSet) -> &[CaseStats] {
         &self.case_stats[set.index()]
+    }
+
+    /// The chance that a case would be remembered if it came up next, if
+    /// the session has a solve of it.
+    pub fn case_recall(&self, (set, number): CaseId) -> Option<f64> {
+        self.case_memories[set.index()].recall(number, unix_time())
     }
 
     /// The case the scramble on screen is of and the algorithm for it, if
@@ -681,14 +691,16 @@ impl App {
     }
 
     /// The kind of scramble wanted: the whole cube, or the session's cases
-    /// of a set, the slower of them more often.
+    /// of a set, the slower and the likelier forgotten of them more often.
     fn scramble_kind(&self) -> ScrambleKind {
         let Some((set, chosen)) = self.scramble_choice.practised() else {
             return ScrambleKind::Random;
         };
         let all = set.numbers();
         let cases = if chosen.is_empty() { &all } else { chosen };
-        ScrambleKind::Cases(set, cases::weights(cases, self.case_stats(set)))
+        let memories = &self.case_memories[set.index()];
+        let weights = cases::weights(cases, self.case_stats(set), memories, unix_time());
+        ScrambleKind::Cases(set, weights)
     }
 
     fn finish_solve(&mut self, now: Instant) {
@@ -919,6 +931,18 @@ impl App {
                     },
                 );
                 cases::stats(set.cases().len(), of_cases)
+            });
+        self.case_memories =
+            CaseSet::ALL.map(|set| {
+                let of_cases = self.solves.iter().zip(&self.solve_cases).filter_map(
+                    |(solve, case)| match *case {
+                        Some((of, number)) if of == set => {
+                            Some((number, solve.outcome(), solve.timestamp))
+                        }
+                        _ => None,
+                    },
+                );
+                Memories::of(set.cases().len(), of_cases)
             });
         if self.scramble_choice.kind.case_set().is_some() {
             self.scrambles.adjust_kind(self.scramble_kind());
@@ -1879,11 +1903,10 @@ mod tests {
         assert_eq!(h.app.solve_cases, [pll(16), pll(1)]);
         assert_eq!(h.app.case_stats(CaseSet::Pll)[15].best, Some(2000));
         assert_eq!(h.app.case_stats(CaseSet::Oll)[15].solves, 0);
+        // Four times as likely for it, and both a sixteenth as heavy for
+        // having only just been solved.
         let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
-        assert!(
-            later[9].starts_with("PLL [(1, 400), (16, 100)] "),
-            "{later:?}"
-        );
+        assert!(later[9].starts_with("PLL [(1, 25), (16, 6)] "), "{later:?}");
 
         // The cases are kept apart from the OLL ones, and for next time.
         h.send(press('t'));
@@ -1951,14 +1974,16 @@ mod tests {
         h.app.scramble = Some("R U2 R' U' R U' R'".to_owned());
         h.solve(ms(2000));
 
-        // Choose 26 and 27. Only 27 has been timed, so they start level.
+        // Choose 26 and 27. Only 27 has been timed, so they are taken to
+        // be as slow as each other, but 27 has only just been solved and
+        // 26 never has.
         h.send(press('t'));
         h.send(press('l'));
         h.type_text("26 27 ");
         h.enter();
         let scramble = next_scramble(&mut h);
         assert!(
-            scramble.starts_with("OLL [(26, 100), (27, 100)] "),
+            scramble.starts_with("OLL [(26, 100), (27, 6)] "),
             "{scramble}"
         );
 
@@ -1968,7 +1993,7 @@ mod tests {
         h.solve(ms(4000));
         let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
         assert!(
-            later[9].starts_with("OLL [(26, 400), (27, 100)] "),
+            later[9].starts_with("OLL [(26, 25), (27, 6)] "),
             "{later:?}"
         );
 
@@ -1977,7 +2002,7 @@ mod tests {
         h.send(press('y'));
         let later: Vec<String> = (0..10).map(|_| next_scramble(&mut h)).collect();
         assert!(
-            later[9].starts_with("OLL [(26, 100), (27, 100)] "),
+            later[9].starts_with("OLL [(26, 100), (27, 6)] "),
             "{later:?}"
         );
     }
