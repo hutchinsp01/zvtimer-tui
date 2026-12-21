@@ -210,13 +210,19 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
     let help_height = if help.is_some() { 2 } else { 0 };
     // The case to do on a smart cube, turned as it is to be solved.
     let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
-    let pattern = app
-        .pattern()
-        .filter(|_| !busy)
-        .map(|((set, _), cube)| match set {
-            CaseSet::Oll => diagram_lines(&oll::diagram(&cube)),
-            CaseSet::Pll => picture_lines(&oll::top_layer(&cube)),
-        });
+    let pattern = app.pattern().filter(|_| !busy).map(|((set, _), cube)| {
+        // As large as leaves room for the time in its smaller
+        // lettering, the hint and the gaps between them.
+        let taken = stage_lines.len() as u16 + help_height + 7;
+        let size = (1..=BIGGEST_CASE)
+            .rev()
+            .find(|&size| {
+                let (width, height) = big_case_size(size);
+                width <= area.width && height + taken <= area.height
+            })
+            .unwrap_or(1);
+        big_case_lines(set, &cube, size)
+    });
     let pattern_height = pattern.as_ref().map_or(0, |lines| lines.len() as u16 + 1);
     let stage_height = stage_lines.len() as u16;
     let room_for_time = Rect {
@@ -768,6 +774,79 @@ fn draw_cases_tab(frame: &mut Frame, app: &App, menu: &ScrambleMenu, set: CaseSe
         Paragraph::new(Vec::from_iter(notes)).yellow().centered(),
         note_area,
     );
+}
+
+/// The largest a case is drawn under the clock: how many rows of the screen
+/// each sticker of the top face takes.
+const BIGGEST_CASE: u16 = 4;
+
+/// How wide and how tall `big_case_lines` draws a case at a size.
+fn big_case_size(size: u16) -> (u16, u16) {
+    if size < 2 {
+        return (10, 5);
+    }
+    // Three stickers and the gaps after them, between two bars.
+    (3 * (2 * size + 1) + 5, 3 * size + 2)
+}
+
+/// A case seen from above, drawn large for doing on a smart cube: each
+/// sticker a block of solid colour with a gap round it, and the stickers on
+/// the sides of the top layer as bars beside the face. An OLL case is in
+/// yellow and grey alone, since only which stickers are yellow matters to
+/// it, and a PLL case has the colours of its sides. At the smallest size it
+/// is drawn as it is in the scramble menu.
+fn big_case_lines(set: CaseSet, cube: &kewb::CubieCube, size: u16) -> Vec<Line<'static>> {
+    let stickers = oll::top_layer(cube);
+    if size < 2 {
+        return match set {
+            CaseSet::Oll => diagram_lines(&oll::diagram(cube)),
+            CaseSet::Pll => picture_lines(&stickers),
+        };
+    }
+    // Colours from the 256 every terminal has, which are the same whatever
+    // its theme makes of the first sixteen.
+    let yellow = Color::Indexed(226);
+    let colour = |row: usize, column: usize| -> Option<Color> {
+        let sticker = stickers[row][column]?;
+        let on_top = (1..4).contains(&row) && (1..4).contains(&column);
+        Some(match (set, sticker) {
+            (_, Sticker::U) => yellow,
+            (CaseSet::Oll, _) if on_top => Color::Indexed(238),
+            (CaseSet::Oll, _) => return None,
+            (CaseSet::Pll, Sticker::F) => Color::Indexed(40),
+            (CaseSet::Pll, Sticker::R) => ORANGE,
+            (CaseSet::Pll, Sticker::B) => Color::Indexed(27),
+            (CaseSet::Pll, Sticker::L) => Color::Indexed(196),
+            (CaseSet::Pll, Sticker::D) => Color::Indexed(255),
+        })
+    };
+
+    let size = usize::from(size);
+    let mut lines = Vec::new();
+    for row in 0..5 {
+        // A row of the face is `size` rows of the screen, the last of them
+        // filled only in its top half, which leaves a gap under it. A row
+        // of bars is one such half row.
+        let rows = if (1..4).contains(&row) { size } else { 1 };
+        for part in 0..rows {
+            let fill = if part + 1 == rows { "▀" } else { "█" };
+            let spans = (0..5).flat_map(|column| {
+                let width = if (1..4).contains(&column) {
+                    2 * size
+                } else {
+                    2
+                };
+                let cell = match colour(row, column) {
+                    Some(colour) => Span::styled(fill.repeat(width), Style::new().fg(colour)),
+                    None => Span::from(" ".repeat(width)),
+                };
+                // A column's gap after every sticker but the last.
+                [cell, Span::from(if column < 4 { " " } else { "" })]
+            });
+            lines.push(Line::from_iter(spans));
+        }
+    }
+    lines
 }
 
 /// A case seen from above, two columns to a sticker. The top face is solid:
@@ -1777,7 +1856,6 @@ mod tests {
         let (app, _dir) = app_with_cube(Some(&scramble));
 
         let screen = render(&app, 120, 40);
-        println!("{screen}");
         assert!(screen.contains("no scramble needed"));
         assert!(!screen.contains(&scramble));
         assert!(screen.contains("cube: GAN16ui_FF89 · battery 80%"));
@@ -1804,5 +1882,30 @@ mod tests {
         )));
 
         assert!(render(&app, 120, 40).contains("cube: no cube found"));
+    }
+
+    #[test]
+    fn a_case_for_a_smart_cube_is_drawn_as_large_as_fits() {
+        let cube =
+            kewb::CubieCube::default().apply_moves(CaseSet::Pll.labelled("T").unwrap().setup);
+        for size in 1..=BIGGEST_CASE {
+            let lines = big_case_lines(CaseSet::Pll, &cube, size);
+            let (width, height) = big_case_size(size);
+            assert_eq!(lines.len(), usize::from(height));
+            assert!(lines.iter().all(|line| line.width() == usize::from(width)));
+        }
+
+        // In a tall window it is at its largest, and in a short one small
+        // enough to leave the time and the hint their room.
+        let case = CaseSet::Pll.labelled("T").unwrap();
+        let turns: Vec<String> = case.setup.iter().map(ToString::to_string).collect();
+        let (app, _dir) = app_with_cube(Some(&turns.join(" ")));
+        let yellow = |cell: &Cell| cell.fg == Color::Indexed(226);
+        let rows = |height| {
+            let lines = render_cells(&app, 120, height, yellow);
+            lines.iter().filter(|line| !line.is_empty()).count()
+        };
+        assert_eq!(rows(50), 12);
+        assert_eq!(rows(24), 6);
     }
 }
