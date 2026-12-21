@@ -189,7 +189,8 @@ const MOST_WAITING: usize = 16;
 /// The cube says where its pieces are when asked, and reports each turn as
 /// it is made. Turns are numbered, so one that was lost on the way shows as
 /// a gap: the turns after it wait while the cube is asked for the missing
-/// ones, so that the state is never wrong, only late.
+/// ones, so that the state is never wrong, only late. If they never come,
+/// the pieces are put where the cube next says they are.
 #[derive(Default)]
 pub struct Tracker {
     /// Where the pieces are after the last turn followed. None until the
@@ -202,6 +203,14 @@ pub struct Tracker {
     /// Turns that came after a gap, in order.
     waiting: VecDeque<(u8, Move)>,
     last_turn: Option<Instant>,
+    /// What takes where the cube says its pieces are to where they are
+    /// taken to be, which differ once the cube has been marked solved.
+    /// Worked out whenever the cube says where they are with no turn
+    /// missing.
+    apart: Option<CubieCube>,
+    /// Whether the cube has been asked for missed turns since it last
+    /// said where its pieces are, and they haven't come.
+    asked: bool,
 }
 
 impl Tracker {
@@ -289,15 +298,33 @@ impl Tracker {
             .last_turn
             .is_none_or(|last| now.saturating_duration_since(last) > SETTLE);
         let behind = self.latest.wrapping_sub(self.followed);
-        if settled && behind > 0 && self.latest != 0 {
-            let newest = self
-                .waiting
-                .front()
-                .map_or(self.latest.wrapping_add(1), |&(number, _)| number);
-            events.push(Event::Send(request_history(
-                newest,
-                behind.saturating_add(1),
-            )));
+        let said = parse_state(message);
+        if behind == 0 {
+            self.asked = false;
+            if let (Some(cube), Some(said)) = (self.cube, said) {
+                self.apart = Some(cube * crate::judge::inverse(&said));
+            }
+        } else if let (true, true, Some(said)) = (settled, self.asked, said) {
+            // The missed turns were asked for and haven't come, which
+            // would leave every turn after them waiting for good.
+            let apart = self.apart.unwrap_or_default();
+            self.cube = Some(apart * said);
+            self.followed = self.latest;
+            self.waiting.clear();
+            self.asked = false;
+            events.extend(self.state(true));
+        } else if settled {
+            self.asked = true;
+            if self.latest != 0 {
+                let newest = self
+                    .waiting
+                    .front()
+                    .map_or(self.latest.wrapping_add(1), |&(number, _)| number);
+                events.push(Event::Send(request_history(
+                    newest,
+                    behind.saturating_add(1),
+                )));
+            }
         }
     }
 
@@ -597,6 +624,62 @@ mod tests {
         let events = tracker.message(&[0xD1, 3, 11, 0xA3, 0x00], now);
         let cube = CubieCube::default().apply_moves(&[Move::U3, Move::R]);
         assert_eq!(events.last(), Some(&Event::State { cube, turned: true }));
+    }
+
+    /// The message in which a solved cube says where its pieces are,
+    /// after the turn with this number.
+    fn solved_state(number: u8) -> Vec<u8> {
+        let mut solved = vec![
+            0xED, 0x0E, number, 0, 0x05, 0x39, 0x70, 0, 0, 0x09, 0x1A, 0x2B, 0x3C,
+        ];
+        solved.extend([0x4D, 0, 0, 0, 0, 0, 0]);
+        solved
+    }
+
+    #[test]
+    fn missed_turns_that_never_come_are_made_up_for_by_where_the_cube_says_it_is() {
+        let now = Instant::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let mut tracker = tracker(now);
+        let turned = CubieCube::default().apply_move(Move::U);
+        tracker.message(&turn(10, 0x02), now);
+
+        // Two turns went missing, and a third is waiting behind them.
+        assert_eq!(tracker.message(&turn(13, 0x20), now).len(), 1);
+        let asked = tracker.message(&solved_state(13), later(1));
+        assert!(matches!(asked[..], [Event::Send(_)]));
+
+        // Nothing came of asking, and the cube says it is solved.
+        let events = tracker.message(&solved_state(13), later(2));
+        let cube = CubieCube::default();
+        assert_eq!(events, [Event::State { cube, turned: true }]);
+
+        // The turns after that are followed as before.
+        let events = tracker.message(&turn(14, 0x02), later(2));
+        assert_eq!(
+            events,
+            [Event::State {
+                cube: turned,
+                turned: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_cube_marked_solved_stays_apart_from_where_the_cube_says_it_is() {
+        let now = Instant::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let mut tracker = tracker(now);
+        tracker.message(&turn(10, 0x02), now);
+        tracker.mark_solved();
+        // The cube now says where its pieces are, which isn't where they
+        // are taken to be. What is between the two is kept.
+        assert_eq!(tracker.message(&solved_state(10), later(1)), []);
+
+        // Turns go missing, and the cube is back where it said it was.
+        tracker.message(&solved_state(12), later(2));
+        let events = tracker.message(&solved_state(12), later(3));
+        assert_eq!(states(&events), [(SOLVED.to_owned(), true)]);
     }
 
     #[test]
