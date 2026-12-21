@@ -199,10 +199,13 @@ refused.
 ### Cases
 
 With a cube connected and scrambles of OLL or PLL cases, there is nothing to
-scramble. The case to do is drawn under the clock, turned the way it is to
-be solved, and you do its algorithm on the cube as the cube is. The clock
-starts at the cube's first turn and stops by itself at the turn that would
-have solved the case.
+scramble. Hold space and release it, as to start any solve: a case comes up
+under the clock, drawn large and turned the way it is to be solved, and the
+clock starts at that moment, so that telling which case it is counts. You do
+its algorithm on the cube as the cube is, and the clock stops by itself at
+the turn that would have solved the case. A second and a half later the next
+case comes up and the clock starts again, and so on with nothing pressed,
+until a key is.
 
 That works because the cube reports every turn: what your turns would have
 done to the case drawn can be worked out without the cube ever being in it.
@@ -210,25 +213,29 @@ So the cube is never solved between cases, and needn't be. Its last layer
 ends up in a mess, which makes no difference. The cube can be held any way
 up, and turning the top layer first, or the whole cube, is fine.
 
+The picture follows the cube, each turn moving its stickers as it would the
+case's. For that the cube is taken to be held with yellow on top and green
+in front, until a case is solved holding it another way, which shows how it
+is held. Turned over part of the way through the cases, the picture is wrong
+until the next case is solved. The judging doesn't depend on it.
+
 - **Solved**: the clock stops and the time is recorded, as soon as the last
   layer would be oriented (OLL) or the cube solved but for a turn of the top
   (PLL).
 - **Wrong algorithm**: if an algorithm is finished, leaving the first two
   layers solved again, but the case isn't solved and the cube is then left
   alone for two seconds, the solve is recorded as a DNF with the time of its
-  last turn. A pause before starting, or part of the way through, is not
-  taken for that.
-- **Giving up**: any key stops the clock and records a DNF. `d` takes the
-  DNF off again if the judging was wrong.
-- **Thrown away**: `esc` stops the clock and records nothing, for when the
-  cube was only being fiddled with. The same case is still to do.
+  last turn, and the next case comes up. A pause before starting, or part of
+  the way through, is not taken for that.
+- **Giving up**: any key stops the clock, records a DNF and stops cases
+  coming up. `d` takes the DNF off again if the judging was wrong.
+- **Thrown away**: `esc` stops the clock and records nothing, and stops
+  cases coming up. The same case is still to do. So is one that has been up
+  for twenty seconds without the cube being turned.
 
-A turn only starts the clock while the cube's first two layers are solved,
-so putting them back after an algorithm went astray is left alone. Turns in
-the second after a solve are left alone too, for lining up the top layer.
-
-Holding space still works: the clock then starts when space is released,
-which counts the time taken to tell which case it is, and the cube stops it.
+Any key between cases stops the next one coming up, and space starts them
+again. The next case waits while the cube's first two layers aren't solved,
+so there is time to put them back after an algorithm went astray.
 
 Everything else is as without a cube: which cases come up and how often,
 their stats, and the algorithm shown for a case being learnt.

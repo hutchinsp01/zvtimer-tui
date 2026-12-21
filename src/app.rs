@@ -33,12 +33,19 @@ const WRONG_AFTER: Duration = Duration::from_secs(2);
 /// For this long after a solve a smart cube's turns don't start another, so
 /// that lining up the top layer once the clock has stopped is left alone.
 const CUBE_REST: Duration = Duration::from_secs(1);
+/// How long after a case is done on a smart cube the next one comes up.
+const NEXT_CASE_AFTER: Duration = Duration::from_millis(1500);
+/// A case shown to a smart cube that hasn't been turned in this long is
+/// taken not to have been looked at, and is thrown away.
+const UNATTENDED_AFTER: Duration = Duration::from_secs(20);
 
 /// A solve that a smart cube is being watched for the end of.
 #[derive(Debug, Clone, Copy)]
 struct CubeSolve {
     /// Where the cube's pieces were when the solve began.
     from: CubieCube,
+    /// Whether the cube has been turned since.
+    turned: bool,
     /// Whether the first two layers have been taken apart since, as any
     /// algorithm does on its way.
     begun: bool,
@@ -205,6 +212,13 @@ pub struct App {
     cube_solve: Option<CubeSolve>,
     /// When the smart cube's turns can next start a solve.
     cube_rested: Option<Instant>,
+    /// When the next case is to come up for the smart cube by itself, while
+    /// cases are being done one after another.
+    cube_next: Option<Instant>,
+    /// How the smart cube is taken to be held, as `judge::views` numbers
+    /// the ways, which is what the picture of a case being done is drawn
+    /// for.
+    cube_way: usize,
     hold: HoldDetector,
     scrambles: ScrambleQueue,
     file: SolveFile,
@@ -246,6 +260,8 @@ impl App {
             cube_state: None,
             cube_solve: None,
             cube_rested: None,
+            cube_next: None,
+            cube_way: judge::usual_way(),
             hold: HoldDetector::new(key_releases_reported),
             scrambles,
             file,
@@ -297,7 +313,50 @@ impl App {
             && self.verdict() == Some(Verdict::Wrong)
         {
             self.finish_solve(solve.last_turn, Penalty::Dnf);
+            self.cube_next = Some(now + NEXT_CASE_AFTER);
         }
+        // Nobody is there for a case that has never been turned.
+        if let Some(solve) = self.cube_solve
+            && !solve.turned
+            && self.pattern().is_some()
+            && now.saturating_duration_since(solve.last_turn) >= UNATTENDED_AFTER
+        {
+            self.discard_solve(now);
+        }
+        // The next case comes up by itself, once the cube is fit for it.
+        if self.cube_next.is_some_and(|next| now >= next)
+            && self.pattern().is_some()
+            && self.cube_ready()
+            && let Some(from) = self.cube_state
+        {
+            self.cube_next = None;
+            self.timer.start(now);
+            self.watch_cube(from, now);
+        }
+    }
+
+    /// Stops the clock on a solve the smart cube is being watched for and
+    /// records nothing. Its scramble is still to do.
+    fn discard_solve(&mut self, now: Instant) {
+        let elapsed = self.timer.stop(now).unwrap_or_default();
+        self.stages.finish(elapsed);
+        self.cube_solve = None;
+        self.cube_next = None;
+    }
+
+    /// Whether the next case is about to come up for the smart cube by
+    /// itself.
+    pub fn cube_next_pending(&self) -> bool {
+        self.cube_next.is_some() && self.cube_live()
+    }
+
+    /// The case being done on the smart cube as the turns made so far have
+    /// left it, for a cube held the way it was when it last solved one.
+    pub fn pattern_now(&self) -> Option<(CaseId, CubieCube)> {
+        let (case, start) = self.pattern()?;
+        let (solve, cube) = (self.cube_solve?, self.cube_state?);
+        let turned = judge::inverse(&solve.from) * cube;
+        Some((case, start * judge::views(&turned)[self.cube_way]))
     }
 
     /// Whether a smart cube is being followed.
@@ -307,9 +366,9 @@ impl App {
 
     /// The case to be solved on the smart cube and a cube with that case,
     /// while a cube is being followed and the scramble is of a case. The
-    /// case is then shown rather than scrambled to: the algorithm for it
-    /// is done on the cube as it is, and judged by what it would do to the
-    /// case.
+    /// case is then shown rather than scrambled to, from when the clock
+    /// starts: the algorithm for it is done on the cube as it is, and
+    /// judged by what it would do to the case.
     pub fn pattern(&self) -> Option<(CaseId, CubieCube)> {
         self.cube_state?;
         let scramble = self.scramble.as_deref()?;
@@ -318,9 +377,9 @@ impl App {
         Some((case, CubieCube::default().apply_moves(&turns)))
     }
 
-    /// Whether the smart cube's next turn starts the clock: for a case,
-    /// once its first two layers are solved, and for the whole cube, once
-    /// it has been scrambled.
+    /// Whether the smart cube is fit to start a solve: for a case, with its
+    /// first two layers solved, and for the whole cube, once it has been
+    /// scrambled. The whole cube's next turn then starts the clock.
     pub fn cube_ready(&self) -> bool {
         let busy = self.prompt.is_some() || self.picker.is_some() || self.scramble_menu.is_some();
         match (&self.cube_state, &self.scramble) {
@@ -372,8 +431,11 @@ impl App {
             Update::State { cube, turned, at } => {
                 let ready = self.cube_ready();
                 let before = self.cube_state.replace(cube);
+                // A case is timed from when it is shown, so that telling
+                // which it is counts. Only a whole solve starts at a turn.
                 let rested = self.cube_rested.is_none_or(|rested| at >= rested);
-                if let (true, true, Some(from)) = (turned, ready && rested, before) {
+                let starts = ready && rested && self.pattern().is_none();
+                if let (true, true, Some(from)) = (turned, starts, before) {
                     self.timer.start(at);
                     self.watch_cube(from, at);
                 }
@@ -386,11 +448,23 @@ impl App {
                 if let Some(solve) = &mut self.cube_solve {
                     if turned {
                         solve.last_turn = at;
+                        solve.turned = true;
                     }
                     solve.begun |= verdict == Some(Verdict::Unfinished);
                 }
                 if verdict == Some(Verdict::Solved) {
+                    let case = self.pattern().zip(self.cube_solve);
                     self.finish_solve(at, Penalty::None);
+                    if let Some((((set, _), case), solve)) = case {
+                        // The cube is still held the way that solved this
+                        // one, likely as not, and the next comes up.
+                        let turned = judge::inverse(&solve.from) * cube;
+                        let ways = judge::solving_ways(set, &case, &turned);
+                        if !ways.contains(&self.cube_way) {
+                            self.cube_way = ways.first().copied().unwrap_or(self.cube_way);
+                        }
+                        self.cube_next = Some(at + NEXT_CASE_AFTER);
+                    }
                 }
             }
         }
@@ -401,6 +475,7 @@ impl App {
     fn watch_cube(&mut self, from: CubieCube, at: Instant) {
         self.cube_solve = Some(CubeSolve {
             from,
+            turned: false,
             begun: false,
             last_turn: at,
         });
@@ -416,6 +491,7 @@ impl App {
         self.cube_state = None;
         self.cube_solve = None;
         self.cube_battery = None;
+        self.cube_next = None;
         if self.cube.take().is_some() {
             self.cube_status = None;
         } else {
@@ -447,6 +523,11 @@ impl App {
             return;
         }
 
+        // Any key stops cases coming up for the smart cube by themselves.
+        if key.kind == KeyEventKind::Press {
+            self.cube_next = None;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -454,13 +535,11 @@ impl App {
 
         if self.timer.is_running() {
             // Any key stops the timer, which is easier to hit than space.
-            let elapsed = self.timer.elapsed(now).unwrap_or_default();
             if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc && self.cube_judging() {
-                // A smart cube starts the clock at a turn, wanted or not,
-                // so a solve it is watching can be thrown away.
-                self.timer.stop(now);
-                self.stages.finish(elapsed);
-                self.cube_solve = None;
+                // A smart cube starts the clock at a turn, or brings up
+                // a case, wanted or not, so a solve it is watching can be
+                // thrown away.
+                self.discard_solve(now);
             } else if key.kind == KeyEventKind::Press {
                 // A smart cube stops the clock itself when the solve is
                 // done, so stopping it by hand is giving up.
@@ -2325,42 +2404,128 @@ mod tests {
         (h, cube)
     }
 
+    /// Holds space and lets go, which brings a case up for the smart cube
+    /// and starts the clock.
+    fn show_case(h: &mut Harness) {
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        assert!(h.app.timer.is_running());
+    }
+
     #[test]
-    fn a_case_done_on_a_smart_cube_is_timed_from_its_first_turn_to_its_last() {
+    fn a_case_on_a_smart_cube_is_timed_from_when_it_is_shown() {
         let (mut h, cube) = following_a_cube();
         let (case, _) = h.app.pattern().expect("the scramble is of a case");
         assert_eq!(cases::tag(case), "PLL T");
-        assert!(h.app.cube_ready());
-        assert!(h.app.timer.is_idle(), "nothing has been turned");
+        assert_eq!(h.app.pattern_now(), None, "it isn't shown yet");
 
-        // Fourteen turns, 100 ms apart: 1.3 s from the first to the last.
+        // Turning the cube doesn't start the clock.
+        let cube = h.turn(cube, "U U'");
+        assert!(h.app.timer.is_idle());
+
+        // Half a second to tell which case it is, then fourteen turns
+        // 100 ms apart.
+        show_case(&mut h);
+        assert!(h.app.pattern_now().is_some());
+        h.advance(ms(400));
         let cube = h.turn(cube, T_PERM);
 
         assert!(h.app.timer.is_idle(), "the cube stopped the clock");
-        assert_eq!(h.times(), ["1.30"]);
+        assert_eq!(h.times(), ["1.80"]);
         assert_eq!(h.app.solves[0].comment, "PLL T");
         assert_eq!(h.app.solves[0].scramble, t_scramble());
         assert_eq!(h.saved(), h.app.solves);
-
-        // The cube isn't solved, and needn't be: the next case is done
-        // from wherever the last left it.
+        // The cube isn't solved, and needn't be.
         assert_ne!(cube, CubieCube::default());
+    }
+
+    #[test]
+    fn the_next_case_comes_up_by_itself() {
+        let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
+        let cube = h.turn(cube, T_PERM);
         h.wait_for_scramble();
-        h.advance(ms(1500));
+        assert!(h.app.cube_next_pending());
+
+        // Lining up the top layer meanwhile changes nothing.
+        let cube = h.turn(cube, "U");
+        assert!(h.app.timer.is_idle());
+        h.advance(ms(1400));
+        assert!(
+            h.app.timer.is_running(),
+            "a second and a half after the last"
+        );
+
+        // Done from wherever the last case left the cube.
+        h.advance(ms(300));
         h.turn(cube, &format!("U {T_PERM}"));
-        assert_eq!(h.times(), ["1.30", "1.40"]);
+        assert_eq!(h.times(), ["1.40", "1.80"]);
+    }
+
+    #[test]
+    fn a_key_stops_cases_coming_up() {
+        let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
+        h.turn(cube, T_PERM);
+        h.wait_for_scramble();
+
+        h.send(press('j'));
+        assert!(!h.app.cube_next_pending());
+        h.advance(ms(5000));
+        assert!(h.app.timer.is_idle());
+    }
+
+    #[test]
+    fn a_case_nobody_turns_the_cube_for_is_thrown_away() {
+        let (mut h, _) = following_a_cube();
+        show_case(&mut h);
+        h.advance(ms(19_000));
+        assert!(h.app.timer.is_running());
+
+        h.advance(ms(1_000));
+        assert!(h.app.timer.is_idle());
+        assert_eq!(h.times(), [] as [&str; 0]);
+        assert!(!h.app.cube_next_pending());
     }
 
     #[test]
     fn a_case_can_be_done_holding_the_smart_cube_any_way_up() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         h.turn(cube, &format!("x2 y {T_PERM}"));
-        assert_eq!(h.times(), ["1.30"]);
+        assert_eq!(h.times(), ["1.40"]);
+    }
+
+    #[test]
+    fn the_picture_of_a_case_follows_the_smart_cube() {
+        let (mut h, cube) = following_a_cube();
+        let (_, case) = h.app.pattern().unwrap();
+        show_case(&mut h);
+        assert_eq!(h.app.pattern_now().unwrap().1, case);
+
+        // The cube is held yellow up and green in front, so what it feels
+        // as its bottom and its left are the case's top and right.
+        let cube = h.turn(cube, "z2 U R");
+        let turns = crate::oll::face_turns("U R");
+        assert_eq!(h.app.pattern_now().unwrap().1, case.apply_moves(&turns));
+        h.send(key(KeyCode::Esc, KeyEventKind::Press));
+        let cube = h.turn(cube, "z2 R' U'");
+
+        // Held another way, the picture is wrong until a case has been
+        // solved that way, which shows how the cube is held.
+        show_case(&mut h);
+        let cube = h.turn(cube, T_PERM);
+        h.wait_for_scramble();
+        h.advance(ms(1500));
+        h.turn(cube, "U R");
+        assert_eq!(h.app.pattern_now().unwrap().1, case.apply_moves(&turns));
     }
 
     #[test]
     fn the_wrong_algorithm_on_a_smart_cube_is_a_dnf_once_it_is_left() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         h.turn(cube, SUNE);
         assert!(h.app.timer.is_running(), "there may be more to come");
 
@@ -2370,34 +2535,39 @@ mod tests {
         assert!(h.app.timer.is_idle());
         // Timed to the last turn, not to when it was given up on.
         assert_eq!(h.times(), ["DNF"]);
-        assert_eq!(h.app.solves[0].time_ms, 600);
+        assert_eq!(h.app.solves[0].time_ms, 700);
+        assert!(h.app.cube_next_pending(), "and on to the next");
     }
 
     #[test]
     fn a_pause_before_an_algorithm_is_begun_is_not_a_dnf() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         let cube = h.turn(cube, "U");
         h.advance(ms(5000));
         assert!(h.app.timer.is_running());
 
         h.turn(cube, T_PERM);
-        assert_eq!(h.times(), ["6.40"]);
+        assert_eq!(h.times(), ["6.50"]);
     }
 
     #[test]
     fn stopping_a_smart_cube_solve_by_hand_is_giving_up() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         h.turn(cube, "R U R'");
         h.advance(ms(700));
         h.send(press('a'));
 
         assert_eq!(h.times(), ["DNF"]);
-        assert_eq!(h.app.solves[0].time_ms, 900);
+        assert_eq!(h.app.solves[0].time_ms, 1000);
+        assert!(!h.app.cube_next_pending());
     }
 
     #[test]
     fn escape_throws_a_smart_cube_solve_away() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         h.turn(cube, "R U R'");
         h.send(key(KeyCode::Esc, KeyEventKind::Press));
 
@@ -2407,53 +2577,20 @@ mod tests {
     }
 
     #[test]
-    fn a_smart_cube_with_its_layers_apart_does_not_start_the_clock() {
-        let (mut h, _) = following_a_cube();
-        // The last layer is in a mess, as it is after a few cases.
-        let turns = crate::oll::face_turns(&format!("{SUNE} F R U R' U' F'"));
-        let cube = CubieCube::default().apply_moves(&turns);
-        h.cube(cube, false);
-        let cube = h.turn(cube, "R U R'");
-        h.send(key(KeyCode::Esc, KeyEventKind::Press));
-        assert!(!h.app.cube_ready());
-
-        // Putting it right is left alone.
-        h.advance(ms(2000));
-        let cube = h.turn(cube, "R U' R'");
-        assert!(h.app.timer.is_idle());
-        assert!(h.app.cube_ready());
-
-        h.advance(ms(2000));
-        h.turn(cube, T_PERM);
-        assert_eq!(h.times(), ["1.30"]);
-    }
-
-    #[test]
-    fn a_turn_straight_after_a_smart_cube_solve_does_not_start_another() {
+    fn the_next_case_waits_for_the_smart_cube_to_be_put_right() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
+        // The algorithm, and then a slip that takes a pair out.
         let cube = h.turn(cube, T_PERM);
         h.wait_for_scramble();
+        let cube = h.turn(cube, "R U R'");
+        assert!(!h.app.cube_ready());
 
-        // Lining up the top layer.
-        let cube = h.turn(cube, "U");
+        h.advance(ms(5000));
         assert!(h.app.timer.is_idle());
-
-        h.advance(ms(1000));
-        h.turn(cube, "U");
+        h.turn(cube, "R U' R'");
+        h.advance(ms(10));
         assert!(h.app.timer.is_running());
-    }
-
-    #[test]
-    fn a_smart_cube_ends_a_solve_started_at_the_keyboard() {
-        let (mut h, cube) = following_a_cube();
-        h.send(press(' '));
-        h.advance(ms(400));
-        h.send(release(' '));
-        // Half a second to tell which case it is.
-        h.advance(ms(400));
-        h.turn(cube, T_PERM);
-
-        assert_eq!(h.times(), ["1.80"]);
     }
 
     #[test]
@@ -2502,6 +2639,7 @@ mod tests {
     #[test]
     fn a_case_or_a_solve_given_up_on_has_no_stages() {
         let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
         h.turn(cube, T_PERM);
         assert_eq!(stages::times_of(h.app.file(), &h.app.solves[0]), None);
 

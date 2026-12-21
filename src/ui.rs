@@ -104,7 +104,8 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
     let scramble = match &app.scramble {
         // A case is shown to a smart cube, not scrambled to.
         Some(_) if app.pattern().is_some() => {
-            Line::from("no scramble needed: do the case shown below on the cube, as it is").dim()
+            Line::from("no scramble needed: a case comes up, and is done on the cube as it is")
+                .dim()
         }
         Some(scramble) => Line::from(scramble.as_str()).bold(),
         None => Line::from("generating scramble…").dim(),
@@ -159,10 +160,12 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
             }
             let hint = if busy {
                 ""
-            } else if app.pattern().is_some() && ready {
-                "do this case on the cube · its first turn starts the clock"
-            } else if app.pattern().is_some() {
+            } else if app.pattern().is_some() && !ready {
                 "solve the cube's first two layers to carry on"
+            } else if app.cube_next_pending() {
+                "the next case is coming · any key to stop"
+            } else if app.pattern().is_some() {
+                "hold space, then release: a case comes up and the clock starts"
             } else if ready {
                 "scrambled · the cube's first turn starts the clock"
             } else if app.cube_live() {
@@ -208,9 +211,9 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         ])
     });
     let help_height = if help.is_some() { 2 } else { 0 };
-    // The case to do on a smart cube, turned as it is to be solved.
+    // The case being done on a smart cube, as the turns so far have left it.
     let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
-    let pattern = app.pattern().filter(|_| !busy).map(|((set, _), cube)| {
+    let pattern = app.pattern_now().filter(|_| !busy).map(|((set, _), cube)| {
         // As large as leaves room for the time in its smaller
         // lettering, the hint and the gaps between them.
         let taken = stage_lines.len() as u16 + help_height + 7;
@@ -1853,16 +1856,38 @@ mod tests {
         let case = CaseSet::Pll.labelled("T").unwrap();
         let turns: Vec<String> = case.setup.iter().map(ToString::to_string).collect();
         let scramble = turns.join(" ");
-        let (app, _dir) = app_with_cube(Some(&scramble));
+        let (mut app, _dir) = app_with_cube(Some(&scramble));
 
+        // Nothing of the case is given away before the clock starts.
         let screen = render(&app, 120, 40);
         assert!(screen.contains("no scramble needed"));
         assert!(!screen.contains(&scramble));
         assert!(screen.contains("cube: GAN16ui_FF89 · battery 80%"));
-        assert!(screen.contains("do this case on the cube"));
-        // The case's picture: its top face is three stickers wide.
-        assert!(screen.contains("██████"));
+        assert!(screen.contains("a case comes up and the clock starts"));
+        assert!(!screen.contains("██████"));
         assert!(screen.contains("z cube is solved"));
+
+        // Its picture comes up with the clock: the top face is three
+        // stickers wide.
+        start_case(&mut app);
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("██████"));
+        assert!(screen.contains("stops when solved"));
+    }
+
+    /// Holds space and lets go, which brings a case up for a smart cube.
+    fn start_case(app: &mut App) {
+        let key = |kind| {
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                kind,
+            ))
+        };
+        let now = Instant::now();
+        app.handle_event(key(KeyEventKind::Press), now);
+        app.handle_event(key(KeyEventKind::Release), now + Duration::from_millis(400));
+        assert!(app.timer.is_running());
     }
 
     #[test]
@@ -1899,13 +1924,14 @@ mod tests {
         // enough to leave the time and the hint their room.
         let case = CaseSet::Pll.labelled("T").unwrap();
         let turns: Vec<String> = case.setup.iter().map(ToString::to_string).collect();
-        let (app, _dir) = app_with_cube(Some(&turns.join(" ")));
+        let (mut app, _dir) = app_with_cube(Some(&turns.join(" ")));
+        start_case(&mut app);
         let yellow = |cell: &Cell| cell.fg == Color::Indexed(226);
         let rows = |height| {
             let lines = render_cells(&app, 120, height, yellow);
             lines.iter().filter(|line| !line.is_empty()).count()
         };
         assert_eq!(rows(50), 12);
-        assert_eq!(rows(24), 6);
+        assert_eq!(rows(16), 6);
     }
 }

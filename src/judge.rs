@@ -41,6 +41,25 @@ pub fn verdict(set: CaseSet, case: &CubieCube, turned: &CubieCube) -> Verdict {
     }
 }
 
+/// The ways of holding the cube, as `views` numbers them, in which the
+/// turns made have solved a case. None if they haven't.
+pub fn solving_ways(set: CaseSet, case: &CubieCube, turned: &CubieCube) -> Vec<usize> {
+    let views = views(turned);
+    let solves = |way: &usize| is_done(set, &(*case * views[*way]));
+    (0..views.len()).filter(solves).collect()
+}
+
+/// The way of holding the cube, as `views` numbers them, that a case's
+/// pictures are drawn for: yellow on top and green in front, the cube
+/// itself calling white the top and green the front.
+pub fn usual_way() -> usize {
+    let turn = |turn: Move| CubieCube::default().apply_move(turn);
+    let (bottom, front) = (views(&turn(Move::D)), views(&turn(Move::F)));
+    (0..24)
+        .find(|&way| bottom[way] == turn(Move::U) && front[way] == turn(Move::F))
+        .expect("one way of holding the cube turns it over about its front")
+}
+
 /// Whether a case of a set has been solved: for OLL the last layer is
 /// oriented, and for PLL the cube is solved but for a turn of the top.
 fn is_done(set: CaseSet, cube: &CubieCube) -> bool {
@@ -272,6 +291,21 @@ mod tests {
                 assert_ne!(verdict(set, &state, &part), Verdict::Solved);
             }
         }
+    }
+
+    #[test]
+    fn the_way_a_cube_was_held_is_told_from_what_solved_the_case() {
+        let case = CaseSet::Pll.labelled("T").unwrap();
+        let state = CubieCube::default().apply_moves(case.setup);
+        let usual = usual_way();
+        // The algorithm as a cube held the usual way reports it: its top
+        // is the cube's bottom, and its right the cube's left.
+        let held = after(&format!("z2 {}", case.alg));
+        assert!(solving_ways(CaseSet::Pll, &state, &held).contains(&usual));
+        assert_eq!(views(&held)[usual], after(case.alg));
+        // Held as the cube itself sees things, it was another way.
+        assert!(!solving_ways(CaseSet::Pll, &state, &after(case.alg)).contains(&usual));
+        assert!(solving_ways(CaseSet::Pll, &state, &after("R U R'")).is_empty());
     }
 
     #[test]
