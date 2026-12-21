@@ -1,5 +1,6 @@
 //! Drawing. Everything here is a pure function of the app's state.
 
+use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use tui_big_text::{BigText, PixelSize};
 
 use crate::app::{AlgPrompt, App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
 use crate::cases::{self, CaseSet};
+use crate::judge::Progress;
 use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
 use crate::recognition;
@@ -110,7 +112,7 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
             Line::from("no scramble needed: a case comes up, and is done on the cube as it is")
                 .dim()
         }
-        Some(scramble) => Line::from(scramble.as_str()).bold(),
+        Some(scramble) => scramble_line(scramble, app.scramble_progress()),
         None => Line::from("generating scramble…").dim(),
     };
     let cube = match &app.cube_status {
@@ -145,6 +147,32 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
+/// A scramble with the turns a smart cube has made of it greyed out, and
+/// the half turn it is half way through in yellow. Struck through in red if
+/// the cube has left the scramble.
+fn scramble_line(scramble: &str, progress: Option<Progress>) -> Line<'static> {
+    let (done, half) = match progress {
+        Some(Progress::Done { turns, half }) => (turns, half),
+        Some(Progress::Off) => return Line::from(scramble.to_owned()).red().crossed_out(),
+        None => (0, false),
+    };
+    let turns = scramble
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(place, turn)| {
+            let turn = Span::from(turn.to_owned());
+            let turn = match place.cmp(&done) {
+                Ordering::Less => turn.fg(Color::DarkGray),
+                Ordering::Equal if half => turn.yellow().bold(),
+                _ => turn.bold(),
+            };
+            [turn, Span::from(" ")]
+        });
+    let mut turns: Vec<Span> = turns.collect();
+    turns.pop();
+    Line::from(turns)
+}
+
 /// The big time readout and the hint underneath it.
 fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
     // What there is to say about the stages of solves goes under the hint.
@@ -176,6 +204,8 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
                 "hold space, then release: a case comes up and the clock starts"
             } else if ready {
                 "scrambled · the cube's first turn starts the clock"
+            } else if app.scramble_progress() == Some(Progress::Off) {
+                "the cube has left the scramble: undo the last turn, or solve it and start again"
             } else if app.cube_live() {
                 "scramble the cube, and its next turn starts the clock"
             } else {
@@ -1964,6 +1994,33 @@ mod tests {
         let screen = render(&app, 120, 40);
         assert!(screen.contains("R U R' U' F2 D"));
         assert!(screen.contains("scramble the cube, and its next turn starts the clock"));
+    }
+
+    #[test]
+    fn the_scramble_is_greyed_out_as_a_smart_cube_does_it() {
+        use crate::smartcube::Update;
+        let (mut app, _dir) = app_with_cube(None);
+        let turn_to = |app: &mut App, turns: &str| {
+            app.cube_update(Update::State {
+                cube: kewb::CubieCube::default().apply_moves(&oll::face_turns(turns)),
+                turned: true,
+                at: Instant::now(),
+            });
+        };
+        let coloured = |app: &App, colour: Color| {
+            let lines = render_cells(app, 120, 40, |cell| cell.fg == colour);
+            lines[..4].join("").trim().to_owned()
+        };
+
+        assert_eq!(coloured(&app, Color::DarkGray), "");
+        // Three turns, and half of the half turn after them.
+        turn_to(&mut app, "R U R' U' F");
+        assert_eq!(coloured(&app, Color::DarkGray), "RUR'U'");
+        assert_eq!(coloured(&app, Color::Yellow), "F2");
+
+        turn_to(&mut app, "R U R' U' F L");
+        assert_eq!(coloured(&app, Color::Red), "R U R' U' F2 D");
+        assert!(render(&app, 120, 40).contains("the cube has left the scramble"));
     }
 
     #[test]

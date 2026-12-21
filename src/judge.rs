@@ -110,6 +110,46 @@ pub fn is_scrambled(cube: &CubieCube, scrambled: &CubieCube) -> bool {
     views(cube).contains(scrambled)
 }
 
+/// How far through a scramble a cube that started solved is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// This many of the scramble's turns have been made, and, if `half`,
+    /// a quarter turn of the next, which is a half turn.
+    Done { turns: usize, half: bool },
+    /// The cube isn't anywhere the scramble takes it.
+    Off,
+}
+
+/// How far through a scramble's turns a cube is, however it is held: the
+/// furthest it could be.
+pub fn scramble_progress(cube: &CubieCube, scramble: &[Move]) -> Progress {
+    let views = views(cube);
+    // The cube after none of the scramble's turns, one of them, and so on.
+    let mut after = vec![CubieCube::default()];
+    for &turn in scramble {
+        after.push(after[after.len() - 1].apply_move(turn));
+    }
+    if let Some(turns) = after.iter().rposition(|state| views.contains(state)) {
+        return Progress::Done { turns, half: false };
+    }
+    // Half of a half turn, which is the same either way round.
+    let solved = CubieCube::default();
+    let quarters = [Move::U, Move::D, Move::L, Move::R, Move::F, Move::B];
+    let half_done = |turns: usize| {
+        let quarter = quarters.into_iter().find(|&quarter| {
+            solved.apply_moves(&[quarter, quarter]) == solved.apply_move(scramble[turns])
+        });
+        quarter.is_some_and(|quarter| {
+            views.contains(&after[turns].apply_move(quarter))
+                || views.contains(&after[turns].apply_move(quarter.get_inverse()))
+        })
+    };
+    match (0..scramble.len()).rev().find(|&turns| half_done(turns)) {
+        Some(turns) => Progress::Done { turns, half: true },
+        None => Progress::Off,
+    }
+}
+
 /// What undoes a cube: the state that, put together with it either way
 /// round, gives a solved cube.
 pub fn inverse(cube: &CubieCube) -> CubieCube {
@@ -306,6 +346,26 @@ mod tests {
         // Held as the cube itself sees things, it was another way.
         assert!(!solving_ways(CaseSet::Pll, &state, &after(case.alg)).contains(&usual));
         assert!(solving_ways(CaseSet::Pll, &state, &after("R U R'")).is_empty());
+    }
+
+    #[test]
+    fn a_scramble_is_followed_turn_by_turn() {
+        let scramble = scramble_from_str("R U2 F' L D B2").unwrap();
+        let progress = |turns: &str| scramble_progress(&after(turns), &scramble);
+        let done = |turns, half| Progress::Done { turns, half };
+
+        assert_eq!(progress(""), done(0, false));
+        assert_eq!(progress("R"), done(1, false));
+        // Half of a half turn, either way round.
+        assert_eq!(progress("R U"), done(1, true));
+        assert_eq!(progress("R U'"), done(1, true));
+        assert_eq!(progress("R U2"), done(2, false));
+        assert_eq!(progress("R U2 F' L D B2"), done(6, false));
+        // Held another way while it is scrambled.
+        assert_eq!(progress("x y R U2 F'"), done(3, false));
+
+        assert_eq!(progress("R U2 F"), Progress::Off);
+        assert_eq!(progress("R U2 F' L D B2 U"), Progress::Off);
     }
 
     #[test]

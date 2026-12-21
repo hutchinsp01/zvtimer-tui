@@ -403,6 +403,17 @@ impl App {
         }
     }
 
+    /// How far through the scramble on screen the smart cube is, while it
+    /// is one of the whole cube waiting to be done.
+    pub fn scramble_progress(&self) -> Option<judge::Progress> {
+        let (cube, scramble) = (self.cube_state.as_ref()?, self.scramble.as_deref()?);
+        if !self.timer.is_idle() || cases::identify(scramble).is_some() {
+            return None;
+        }
+        let turns = scramble_from_str(scramble).ok()?;
+        Some(judge::scramble_progress(cube, &turns))
+    }
+
     /// Whether the smart cube is being watched for the end of the solve
     /// being timed.
     pub fn cube_judging(&self) -> bool {
@@ -2678,7 +2689,14 @@ mod tests {
         assert_eq!(h.app.pattern(), None, "the scramble is of the whole cube");
         assert!(!h.app.cube_ready());
 
-        let cube = h.turn(cube, "R U2 F' L D B2");
+        let done = |turns, half| Some(judge::Progress::Done { turns, half });
+        assert_eq!(h.app.scramble_progress(), done(0, false));
+        let cube = h.turn(cube, "R U");
+        assert_eq!(h.app.scramble_progress(), done(1, true));
+        let cube = h.turn(cube, "U B");
+        assert_eq!(h.app.scramble_progress(), Some(judge::Progress::Off));
+        let cube = h.turn(cube, "B' F' L D B2");
+        assert_eq!(h.app.scramble_progress(), done(6, false));
         assert!(h.app.timer.is_idle(), "scrambling isn't solving");
         assert!(h.app.cube_ready());
 

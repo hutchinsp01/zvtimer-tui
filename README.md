@@ -268,6 +268,12 @@ The clock turns green once the cube is in the scrambled state, starts at the
 next turn, and stops when the cube is solved. Any key before that stops it
 as a DNF. The solve is timed in [stages](#stages) along the way.
 
+The scramble is followed as you do it, starting from a solved cube: each
+turn made is greyed out, and a half turn that is half done is yellow. If the
+cube leaves the scramble, with a wrong turn or one too many, the scramble is
+struck through in red until the turn is undone. The cube can be held any way
+up for it.
+
 ### If the cube has lost track
 
 A smart cube works out where its pieces are from the turns it has felt, and
