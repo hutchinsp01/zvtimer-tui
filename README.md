@@ -316,19 +316,28 @@ which there are 41, and the cube says where every piece is. So the case
 behind each pair is recorded with how the pair went, and a session with such
 solves has a panel of F2L cases under the clock, the slowest first:
 
-    case                                         n   mean   look turns
-    corner in, white front · edge front, F up    3   9.84   4.10  13.3
-    white up · edge back, R up                   5   8.02   3.55  11.0
-    white right · edge back, F up                7   3.10   1.20   3.4
+     #   n   mean   look turns short  a short way               case
+    29   3   9.84   4.10  13.3     7  U2 R U' R' F' U' F        corner in, white front · edge front, R up
+    24   5   8.02   3.55  11.0    12  U2 F2 U2 F U F' U F2      white up · edge right, R up
+     4   7   3.10   1.20   3.4     3  R U R'                    white right · edge back, F up
 
+- `#` is the case's number, 1 to 41, as [SpeedCubeDB](https://speedcubedb.com/a/3x3/F2L)
+  and most lists of the cases have them, which is where to look for other
+  ways of doing it.
 - `n` is how often the case has come up, and `mean` the mean time it took,
   from the pair before it going in.
 - `look` is how much of that went by before the pair's first turn: the time
   spent finding the pair and deciding what to do. Turning the whole cube
   round is part of it, since the cube reports only turns of its faces.
 - `turns` is the mean number of quarter turns the pair took, a half turn
-  being two. A case that takes many more than its neighbours is one being
-  done the long way round.
+  being two.
+- `short` is how many quarter turns *a short way* of doing the case takes:
+  the fewest turns of the top, right and front that do it, with the slot at
+  the front right and the top turned to where the case is told from. Lining
+  the top up is a turn or two more. A case whose `turns` are far above its
+  `short` is one being done the long way round. The short way isn't always
+  the most comfortable one, only one that shows how few turns the case
+  needs.
 
 A case is named as it looks with the cross on the bottom and the pair's slot
 at the front right, whichever slot it is, and whatever colours you use.
@@ -339,8 +348,11 @@ comes where the corner is: on top, by which way its white sticker faces, or
 corner is over the slot (or, with the corner in, once the edge is at the
 front), or `edge in`. A turn of the top doesn't change the case.
 
-*A piece in another slot* is not one of the 41: one of the pair's pieces was
-in a different pair's slot, and had to be taken out first.
+*A piece in another slot* is not one of the 41, and has no number: one of the
+pair's pieces was in a different pair's slot, and had to be taken out first.
+
+On a narrow screen what the cases are called is cut short, and the numbers
+are what there is to go by.
 
 The pairs are in the file's `zvtimerF2lPairs` property, each solve's under
 its unix time, as a list of `[case, ms, look ms, turns]`.

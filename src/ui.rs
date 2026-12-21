@@ -49,8 +49,8 @@ const CASES_MAX_ROWS: usize = 15;
 const CASE_COLUMN_WIDTH: u16 = 38;
 /// The most cases of F2L listed under the clock.
 const F2L_MAX_ROWS: usize = 10;
-/// The room given to what a case of F2L is called.
-const F2L_LABEL_WIDTH: usize = 42;
+/// The room given to a way of doing a case of F2L.
+const F2L_WAY_WIDTH: usize = 24;
 /// How much wider a column of cases is with their recognition times.
 const CASE_RECOGNITION_WIDTH: u16 = 7;
 /// How much of a case's name is shown when there is only one column.
@@ -707,8 +707,8 @@ fn f2l_rows(app: &App, area: Rect) -> u16 {
 
 /// How the cases of F2L have gone in this session's solves on a smart
 /// cube, the slowest first: how often each came up, the mean time it took,
-/// how much of that went by before its first turn, and how many quarter
-/// turns it took.
+/// how much of that went by before its first turn, how many quarter turns
+/// it took, and how many a short way of doing it takes.
 fn draw_f2l(frame: &mut Frame, app: &App, rows: usize, area: Rect) {
     let stats = app.f2l_stats();
     let note = if rows < stats.len() {
@@ -723,19 +723,28 @@ fn draw_f2l(frame: &mut Frame, app: &App, rows: usize, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let entry = |case: &str, [count, mean, look, turns]: [&str; 4]| {
-        format!("{case:<F2L_LABEL_WIDTH$} {count:>3} {mean:>6} {look:>6} {turns:>5}")
+    // The numbers come first, and what there is room for of the words.
+    let entry = |[number, count, mean, look, turns, short]: [&str; 6], way: &str, case: &str| {
+        format!(
+            "{number:>2} {count:>3} {mean:>6} {look:>6} {turns:>5} {short:>5}  {way:<F2L_WAY_WIDTH$}  {case}"
+        )
     };
-    let header = Line::from(entry("case", ["n", "mean", "look", "turns"])).dim();
+    let numbers = ["#", "n", "mean", "look", "turns", "short"];
+    let header = Line::from(entry(numbers, "a short way", "case")).dim();
     let rows = stats.iter().take(rows).map(|stats| {
+        let number = f2l::number(stats.case).map(|number| number.to_string());
+        let short = f2l::solution_turns(stats.case).map(|turns| turns.to_string());
         Line::from(entry(
-            &f2l::label(stats.case),
             [
+                number.as_deref().unwrap_or("–"),
                 &stats.count.to_string(),
                 &format_ms(stats.mean),
                 &format_ms(stats.look),
                 &format!("{}.{}", stats.turns / 10, stats.turns % 10),
+                short.as_deref().unwrap_or(""),
             ],
+            f2l::solution(stats.case).unwrap_or(""),
+            &f2l::label(stats.case),
         ))
     });
     let lines: Vec<Line> = std::iter::once(header).chain(rows).collect();
@@ -2071,7 +2080,7 @@ mod tests {
         f2l::record(&mut file, solves[0].timestamp, &pairs);
         let app = app_on(file, solves);
 
-        let screen = render(&app, 120, 40);
+        let screen = render(&app, 160, 40);
         assert!(screen.contains("F2L cases"));
         let listed: Vec<&str> = screen
             .lines()
@@ -2079,9 +2088,23 @@ mod tests {
             .collect();
         assert_eq!(listed.len(), 2);
         assert!(listed[0].contains("white right · edge back, F up"));
-        assert!(listed[0].contains("1 9.00 5.50 12.0"), "{}", listed[0]);
+        assert!(
+            listed[0].contains("4 1 9.00 5.50 12.0 3 R U R'"),
+            "{}",
+            listed[0]
+        );
         assert!(listed[1].contains("white front · edge left, R up"));
-        assert!(listed[1].contains("1 4.00 1.00 7.0"), "{}", listed[1]);
+        assert!(
+            listed[1].contains("3 1 4.00 1.00 7.0 3 F' U' F"),
+            "{}",
+            listed[1]
+        );
+
+        // A narrower screen cuts what the cases are called short, not the
+        // numbers.
+        let narrow = render(&app, 120, 40);
+        assert!(narrow.contains("4 1 9.00 5.50 12.0 3 R U R'"));
+        assert!(!narrow.contains("edge back, F up"));
 
         // There is none without such solves.
         let (app, _dir) = app_with(vec![solve(30_000, Penalty::None)]);

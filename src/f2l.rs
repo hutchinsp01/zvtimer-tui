@@ -40,6 +40,88 @@ const IN_PLACE: Case = 36;
 /// 41 cases only once it has been taken out.
 const STUCK: Case = 42;
 
+/// The number each case is known by, as SpeedCubeDB and most lists of the
+/// 41 have them, in the order of the cases here. Nothing for the two that
+/// aren't among the 41.
+const NUMBERS: [u8; 43] = [
+    23, 18, 17, 24, 19, 22, 21, 20, 32, 31, 12, 2, 14, 16, 4, 8, 10, 6, 34, 36, 15, 13, 1, 11, 5,
+    9, 7, 3, 33, 35, 25, 26, 27, 29, 30, 28, 0, 37, 38, 40, 39, 41, 0,
+];
+
+/// A short way of doing each case from where it is told from, with the
+/// slot at the front right: the fewest turns of the top, right and front
+/// that do it, and of those the least awkward. Found by the search in this
+/// file's tests.
+#[rustfmt::skip]
+const SOLUTIONS: [&str; 43] = [
+    "U2 R2 U2 R' U' R U' R2", // 0: white up · edge front, F up
+    "F' U2 F U F' U' F", // 1: white up · edge front, R up
+    "R U2 R' U' R U R'", // 2: white up · edge right, F up
+    "U2 F2 U2 F U F' U F2", // 3: white up · edge right, R up
+    "U R U2 R2 F R F'", // 4: white up · edge back, F up
+    "U2 R U R' F' U' F", // 5: white up · edge back, R up
+    "R U' R' U2 R U R'", // 6: white up · edge left, F up
+    "U' F' U2 F2 R' F' R", // 7: white up · edge left, R up
+    "R2 U R2 U R2 U2 R2", // 8: white up · edge in
+    "F' U F R U2 R'", // 9: white up · edge in, flipped
+    "R' U2 R2 U R2 U R", // 10: white right · edge front, F up
+    "F R' F' R", // 11: white right · edge front, R up
+    "U' R U' R' U R U R'", // 12: white right · edge right, F up
+    "R U' R' U2 F' U' F", // 13: white right · edge right, R up
+    "R U R'", // 14: white right · edge back, F up
+    "R2 U2 F R2 F' U2 R2", // 15: white right · edge back, R up
+    "U' R U R' U R U R'", // 16: white right · edge left, F up
+    "R' U' R F R' F' U R", // 17: white right · edge left, R up
+    "U' R U2 R' U R U R'", // 18: white right · edge in
+    "U F' U' F U' R U R'", // 19: white right · edge in, flipped
+    "F' U F U2 R U R'", // 20: white front · edge front, F up
+    "U F' U F U' F' U' F", // 21: white front · edge front, R up
+    "U R U' R'", // 22: white front · edge right, F up
+    "F U2 F2 U' F2 U' F'", // 23: white front · edge right, R up
+    "U' R U R' U2 R U' R'", // 24: white front · edge back, F up
+    "U' R U' R' U F' U' F", // 25: white front · edge back, R up
+    "F2 U2 R' F2 R U2 F2", // 26: white front · edge left, F up
+    "F' U' F", // 27: white front · edge left, R up
+    "U' R U' R' U2 R U' R'", // 28: white front · edge in
+    "U' R U R' U F' U' F", // 29: white front · edge in, flipped
+    "F' U2 F U2 R U R'", // 30: corner in · edge front, F up
+    "R' U' R F' R' U R F", // 31: corner in · edge front, R up
+    "U' R U' R2 F R F'", // 32: corner in, white front · edge front, F up
+    "U2 R U' R' F' U' F", // 33: corner in, white front · edge front, R up
+    "U F' U F R U R'", // 34: corner in, white right · edge front, F up
+    "R U2 R' F' U2 F", // 35: corner in, white right · edge front, R up
+    "", // 36: corner in · edge in
+    "R2 U2 F R2 F' U2 R' U R'", // 37: corner in · edge in, flipped
+    "R2 U2 R' U' R U' R' U2 R'", // 38: corner in, white front · edge in
+    "R F U R U' R' F' U' R'", // 39: corner in, white front · edge in, flipped
+    "R U2 R U R' U R U2 R2", // 40: corner in, white right · edge in
+    "R U F R U R' U' F' R'", // 41: corner in, white right · edge in, flipped
+    "", // 42: a piece in another slot
+];
+
+/// The number a case is known by, 1 to 41, if it is one of the 41.
+pub fn number(case: Case) -> Option<u8> {
+    NUMBERS
+        .get(usize::from(case))
+        .copied()
+        .filter(|&number| number > 0)
+}
+
+/// A short way of doing a case, once the top has been turned to where the
+/// case is told from, if it is one of the 41.
+pub fn solution(case: Case) -> Option<&'static str> {
+    SOLUTIONS
+        .get(usize::from(case))
+        .copied()
+        .filter(|turns| !turns.is_empty())
+}
+
+/// How many quarter turns that takes, a half turn being two.
+pub fn solution_turns(case: Case) -> Option<u64> {
+    let quarters = |turn: &str| if turn.ends_with('2') { 2 } else { 1 };
+    Some(solution(case)?.split_whitespace().map(quarters).sum())
+}
+
 /// The stickers of each corner's place among kewb's facelets, the one on
 /// the top or the bottom first: URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB.
 const CORNERS: [[usize; 3]; 8] = [
@@ -446,6 +528,29 @@ mod tests {
     }
 
     #[test]
+    fn every_case_has_its_number_and_a_solution_that_does_it() {
+        let numbers: BTreeSet<u8> = (0..=STUCK).filter_map(number).collect();
+        assert_eq!(numbers, (1..=41).collect());
+        assert_eq!(number(IN_PLACE), None);
+        assert_eq!(number(STUCK), None);
+        assert_eq!(solution(STUCK), None);
+        // The pair joined on top and put in with three turns is the 4th.
+        assert_eq!(number(classify(&after("R U' R'"))), Some(4));
+        assert_eq!(solution(classify(&after("R U' R'"))), Some("R U R'"));
+
+        for case in (0..STUCK).filter(|&case| case != IN_PLACE) {
+            let turns = face_turns(solution(case).unwrap());
+            // Undone from solved, a solution leaves its case, where the
+            // case is told from.
+            let cube = CubieCube::default().apply_moves(&crate::oll::inverse(&turns));
+            assert_eq!(case_as_it_lies(&cube), Some(case), "{}", label(case));
+            assert_eq!(slots_filled(&cube.apply_moves(&turns)), Some([true; 4]));
+        }
+        assert_eq!(solution_turns(classify(&after("R U' R'"))), Some(3));
+        assert_eq!(solution_turns(0), Some(12));
+    }
+
+    #[test]
     fn cases_are_named_as_they_look_from_the_slot() {
         assert_eq!(
             label(classify(&CubieCube::default())),
@@ -594,5 +699,139 @@ mod tests {
             turns: 85,
         };
         assert_eq!(stats, [slowest, other]);
+    }
+}
+
+#[cfg(test)]
+mod search {
+    //! Finds the solutions in `SOLUTIONS`: run with `--ignored --nocapture`.
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::*;
+
+    const TURNS: [(Move, &str); 9] = [
+        (Move::U, "U"),
+        (Move::U2, "U2"),
+        (Move::U3, "U'"),
+        (Move::R, "R"),
+        (Move::R2, "R2"),
+        (Move::R3, "R'"),
+        (Move::F, "F"),
+        (Move::F2, "F2"),
+        (Move::F3, "F'"),
+    ];
+
+    /// Where the pieces of the first two layers are, the others being all
+    /// alike.
+    fn key(cube: &CubieCube) -> Vec<u8> {
+        let corners = (0..8).map(|place| match cube.cp[place] as u8 {
+            piece @ 4.. => piece * 3 + cube.co[place],
+            _ => u8::MAX,
+        });
+        let edges = (0..12).map(|place| match cube.ep[place] as u8 {
+            4..8 => u8::MAX,
+            piece => piece * 2 + cube.eo[place],
+        });
+        corners.chain(edges).collect()
+    }
+
+    /// How awkward a solution is: turns of the front most of all.
+    fn cost(turns: &[usize]) -> usize {
+        let of = |&turn: &usize| match turn {
+            0 | 2 | 3 | 5 => 10,
+            1 | 4 => 14,
+            6 | 8 => 16,
+            _ => 22,
+        };
+        turns.iter().map(of).sum()
+    }
+
+    #[test]
+    #[ignore]
+    fn find_solutions() {
+        // How far every state within six turns of solved is from it, and
+        // the turn that got there.
+        let solved = CubieCube::default();
+        let mut near: HashMap<Vec<u8>, (usize, usize)> = HashMap::from([(key(&solved), (0, 9))]);
+        let mut edge = vec![solved];
+        for depth in 1..=6 {
+            let mut next = Vec::new();
+            for cube in &edge {
+                for (turn, (by, _)) in TURNS.iter().enumerate() {
+                    let cube = cube.apply_move(*by);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = near.entry(key(&cube))
+                    {
+                        entry.insert((depth, turn));
+                        next.push(cube);
+                    }
+                }
+            }
+            edge = next;
+        }
+
+        // A cube with each case, the pair where the case is told from.
+        let ways = [
+            "U", "R U R'", "R U' R'", "R U2 R'", "F' U F", "F' U' F", "F' U2 F",
+        ];
+        let mut places = std::collections::BTreeSet::from([pair_places(&solved)]);
+        let mut cases: BTreeMap<Case, CubieCube> = BTreeMap::new();
+        let mut cubes = vec![solved];
+        while let Some(cube) = cubes.pop() {
+            for way in ways {
+                let cube = cube.apply_moves(&face_turns(way));
+                if places.insert(pair_places(&cube)) {
+                    cubes.push(cube);
+                }
+            }
+            if let Some(case) = case_as_it_lies(&cube) {
+                cases.entry(case).or_insert(cube);
+            }
+        }
+
+        let inverse = |turn: usize| turn / 3 * 3 + 2 - turn % 3;
+        let mut table = vec![String::new(); 43];
+        for (&case, &cube) in &cases {
+            if case == IN_PLACE {
+                continue;
+            }
+            let mut best: Option<(usize, usize, Vec<usize>)> = None;
+            let mut stack = vec![(cube, Vec::new())];
+            while let Some((cube, turns)) = stack.pop() {
+                if let Some(&(depth, _)) = near.get(&key(&cube)) {
+                    // The rest of the way is back along the turns that
+                    // came here from solved.
+                    let mut all = turns.clone();
+                    let mut at = cube;
+                    for _ in 0..depth {
+                        let (_, turn) = near[&key(&at)];
+                        all.push(inverse(turn));
+                        at = at.apply_move(TURNS[inverse(turn)].0);
+                    }
+                    let found = (all.len(), cost(&all), all);
+                    if best
+                        .as_ref()
+                        .is_none_or(|best| (found.0, found.1) < (best.0, best.1))
+                    {
+                        best = Some(found);
+                    }
+                }
+                let longest = best.as_ref().map_or(6, |best| best.0.min(6));
+                if turns.len() < longest {
+                    for (turn, (by, _)) in TURNS.iter().enumerate() {
+                        if turns.last().is_none_or(|last| last / 3 != turn / 3) {
+                            let mut turns = turns.clone();
+                            turns.push(turn);
+                            stack.push((cube.apply_move(*by), turns));
+                        }
+                    }
+                }
+            }
+            let (_, _, turns) = best.unwrap_or_else(|| panic!("nothing found for {case}"));
+            let names: Vec<&str> = turns.iter().map(|&turn| TURNS[turn].1).collect();
+            table[usize::from(case)] = names.join(" ");
+        }
+        for (case, solution) in table.iter().enumerate() {
+            println!("    {solution:?}, // {case}: {}", label(case as Case));
+        }
     }
 }
