@@ -14,6 +14,7 @@ use kewb::scramble::scramble_from_str;
 
 use crate::algs::{self, Algs};
 use crate::cases::{self, CaseId, CaseSet, CaseStats, Memories};
+use crate::f2l;
 use crate::input::{HoldDetector, HoldEvent};
 use crate::judge::{self, Verdict};
 use crate::recognition;
@@ -187,6 +188,11 @@ pub struct App {
     /// which decides how often each comes up. The sets are in the order of
     /// `CaseSet::ALL`.
     case_stats: [Vec<CaseStats>; 2],
+    /// The pairs of F2L of the solve a smart cube is being watched through.
+    f2l: f2l::Tracker,
+    /// How each case of F2L has gone in the session's solves, the slowest
+    /// first.
+    f2l_stats: Vec<f2l::CaseStats>,
     /// The mean time taken to recognise each case of each set, over the
     /// latest of the session's solves of it that a smart cube timed that
     /// for.
@@ -253,6 +259,8 @@ impl App {
             scramble_choice: ScrambleChoice::default(),
             solve_cases: Vec::new(),
             case_stats: CaseSet::ALL.map(|set| vec![CaseStats::default(); set.cases().len()]),
+            f2l: f2l::Tracker::default(),
+            f2l_stats: Vec::new(),
             case_recognition: CaseSet::ALL.map(|set| vec![None; set.cases().len()]),
             case_memories: Default::default(),
             scramble_menu: None,
@@ -347,6 +355,7 @@ impl App {
     fn discard_solve(&mut self, now: Instant) {
         let elapsed = self.timer.stop(now).unwrap_or_default();
         self.stages.finish(elapsed);
+        self.f2l.finish();
         self.cube_solve = None;
         self.cube_next = None;
     }
@@ -462,6 +471,7 @@ impl App {
                     let elapsed = self.timer.elapsed(at).unwrap_or_default();
                     self.stages.seen(judge::stages_done(&cube), elapsed);
                     self.stages.seen_pairs(judge::pairs_done(&cube), elapsed);
+                    self.f2l.seen(&cube, turned, elapsed);
                 }
                 let verdict = self.verdict();
                 if let Some(solve) = &mut self.cube_solve {
@@ -504,6 +514,8 @@ impl App {
             self.stages.seen(judge::stages_done(&from), Duration::ZERO);
             self.stages
                 .seen_pairs(judge::pairs_done(&from), Duration::ZERO);
+            self.f2l.begin();
+            self.f2l.seen(&from, false, Duration::ZERO);
         }
     }
 
@@ -648,6 +660,12 @@ impl App {
     /// order of the cases' numbers.
     pub fn case_stats(&self, set: CaseSet) -> &[CaseStats] {
         &self.case_stats[set.index()]
+    }
+
+    /// How each case of F2L has gone in the session's solves that a smart
+    /// cube followed, the slowest first.
+    pub fn f2l_stats(&self) -> &[f2l::CaseStats] {
+        &self.f2l_stats
     }
 
     /// The mean time taken to recognise each case of a set, in order of
@@ -1026,6 +1044,10 @@ impl App {
             stages::record(&mut self.file, timestamp, times);
             stages::record_pairs(&mut self.file, timestamp, pairs);
         }
+        let pairs = self.f2l.finish();
+        if penalty == Penalty::None && !pairs.is_empty() {
+            f2l::record(&mut self.file, timestamp, &pairs);
+        }
         if let Some(recognised) = recognised {
             let ms = recognised.min(elapsed).as_millis() as u64;
             recognition::record(&mut self.file, timestamp, ms);
@@ -1244,6 +1266,7 @@ impl App {
                 );
                 cases::stats(set.cases().len(), of_cases)
             });
+        self.f2l_stats = f2l::stats(&self.file, &self.solves);
         self.case_recognition = CaseSet::ALL.map(|set| {
             let mut times = vec![Vec::new(); set.cases().len()];
             for (solve, case) in self.solves.iter().zip(&self.solve_cases) {
@@ -2766,6 +2789,32 @@ mod tests {
             stages::pair_times_of(h.app.file(), solve),
             // With a turn to go, the last pair is in but for lining up.
             Some([0, 0, 200, 300])
+        );
+
+        // Each of the two was a pair joined on top.
+        let pairs = f2l::pairs_of(h.app.file(), solve).unwrap();
+        let went: Vec<_> = pairs
+            .iter()
+            .map(|pair| (f2l::label(pair.case), pair.ms, pair.look_ms, pair.turns))
+            .collect();
+        let went: Vec<_> = went
+            .iter()
+            .map(|(label, ms, look, turns)| (label.as_str(), *ms, *look, *turns))
+            .collect();
+        assert_eq!(
+            went,
+            [
+                ("white right · edge back, F up", 200, 0, 3),
+                ("white front · edge left, R up", 400, 100, 4),
+            ]
+        );
+        assert_eq!(
+            h.app
+                .f2l_stats()
+                .iter()
+                .map(|stats| stats.count)
+                .sum::<u64>(),
+            2
         );
     }
 

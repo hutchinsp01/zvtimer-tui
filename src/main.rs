@@ -1,6 +1,7 @@
 mod algs;
 mod app;
 mod cases;
+mod f2l;
 mod gan;
 mod input;
 mod judge;

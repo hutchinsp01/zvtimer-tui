@@ -309,6 +309,42 @@ that go in on the same turn give the second a time of nothing.
 Solves timed from the keyboard, solves of a case and solves given up on have
 no stages.
 
+### F2L cases
+
+Where a pair's corner and edge are when the pair is begun is its case, of
+which there are 41, and the cube says where every piece is. So the case
+behind each pair is recorded with how the pair went, and a session with such
+solves has a panel of F2L cases under the clock, the slowest first:
+
+    case                                         n   mean   look turns
+    corner in, white front · edge front, F up    3   9.84   4.10  13.3
+    white up · edge back, R up                   5   8.02   3.55  11.0
+    white right · edge back, F up                7   3.10   1.20   3.4
+
+- `n` is how often the case has come up, and `mean` the mean time it took,
+  from the pair before it going in.
+- `look` is how much of that went by before the pair's first turn: the time
+  spent finding the pair and deciding what to do. Turning the whole cube
+  round is part of it, since the cube reports only turns of its faces.
+- `turns` is the mean number of quarter turns the pair took, a half turn
+  being two. A case that takes many more than its neighbours is one being
+  done the long way round.
+
+A case is named as it looks with the cross on the bottom and the pair's slot
+at the front right, whichever slot it is, and whatever colours you use.
+*White* is the cross's colour, and `F` and `R` are the colours of the slot's
+front and right, so `F up` is an edge with its front colour on top. First
+comes where the corner is: on top, by which way its white sticker faces, or
+`corner in`, in its slot. Then the edge: on top, by where it is once the
+corner is over the slot (or, with the corner in, once the edge is at the
+front), or `edge in`. A turn of the top doesn't change the case.
+
+*A piece in another slot* is not one of the 41: one of the pair's pieces was
+in a different pair's slot, and had to be taken out first.
+
+The pairs are in the file's `zvtimerF2lPairs` property, each solve's under
+its unix time, as a list of `[case, ms, look ms, turns]`.
+
 Stage times aren't part of a solve. They are all in the file's
 `zvtimerStageTimes` property, each under the solve's unix time, and the pair
 times likewise in `zvtimerPairTimes`. Deleting a
@@ -362,6 +398,7 @@ repeat interval, typically 15–45 ms.
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
 | `stages.rs`   | The four stages of a solve, told from a smart cube           |
 | `recognition.rs` | How long a smart cube's cases took to recognise           |
+| `f2l.rs`      | The cases of F2L, told from a smart cube                     |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
 | `terminal.rs` | Terminal setup and teardown                                  |

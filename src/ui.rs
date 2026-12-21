@@ -15,6 +15,7 @@ use tui_big_text::{BigText, PixelSize};
 
 use crate::app::{AlgPrompt, App, Confirm, NameFor, NamePrompt, Prompt, ScrambleMenu};
 use crate::cases::{self, CaseSet};
+use crate::f2l;
 use crate::judge::Progress;
 use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
@@ -46,6 +47,10 @@ const CASES_MAX_ROWS: usize = 15;
 /// recent mean and how well it is remembered, and the gap before the next
 /// column.
 const CASE_COLUMN_WIDTH: u16 = 38;
+/// The most cases of F2L listed under the clock.
+const F2L_MAX_ROWS: usize = 10;
+/// The room given to what a case of F2L is called.
+const F2L_LABEL_WIDTH: usize = 42;
 /// How much wider a column of cases is with their recognition times.
 const CASE_RECOGNITION_WIDTH: u16 = 7;
 /// How much of a case's name is shown when there is only one column.
@@ -74,7 +79,16 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     // there is room.
     let (case_set, cases) = shown_cases(app);
     let cases_layout = CasesLayout::fit(cases.len(), case_column_width(app, case_set), main);
-    let cases_height = cases_layout.map_or(0, |layout| layout.rows as u16 + 3);
+    // Failing those, the cases of F2L that a smart cube has seen.
+    let f2l_rows = match cases_layout {
+        None => f2l_rows(app, main),
+        Some(_) => 0,
+    };
+    let cases_height = match cases_layout {
+        Some(layout) => layout.rows as u16 + 3,
+        None if f2l_rows > 0 => f2l_rows + 3,
+        None => 0,
+    };
     let [clock_area, cases_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(cases_height)]).areas(main);
     let [solves_area, stats_area] =
@@ -86,6 +100,8 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     frame.render_widget(clock_block, clock_area);
     if let Some(layout) = cases_layout {
         draw_cases(frame, app, case_set, &cases, layout, cases_area);
+    } else if f2l_rows > 0 {
+        draw_f2l(frame, app, usize::from(f2l_rows), cases_area);
     }
     draw_solves(frame, app, solves_area);
     draw_stats(frame, app, stats_area);
@@ -680,6 +696,50 @@ fn draw_cases(
         let lines: Vec<Line> = std::iter::once(header).chain(rows).collect();
         frame.render_widget(Paragraph::new(lines), column_area);
     }
+}
+
+/// How many of the cases of F2L there is room to list under a clock that
+/// has `area` to share with them.
+fn f2l_rows(app: &App, area: Rect) -> u16 {
+    let room = area.height.saturating_sub(CLOCK_MIN_HEIGHT + 3) as usize;
+    app.f2l_stats().len().min(room).min(F2L_MAX_ROWS) as u16
+}
+
+/// How the cases of F2L have gone in this session's solves on a smart
+/// cube, the slowest first: how often each came up, the mean time it took,
+/// how much of that went by before its first turn, and how many quarter
+/// turns it took.
+fn draw_f2l(frame: &mut Frame, app: &App, rows: usize, area: Rect) {
+    let stats = app.f2l_stats();
+    let note = if rows < stats.len() {
+        format!(" the slowest {rows} of {} cases ", stats.len())
+    } else {
+        " slowest first ".to_owned()
+    };
+    let block = Block::bordered()
+        .title(" F2L cases ")
+        .title_bottom(Line::from(note).dim().right_aligned())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let entry = |case: &str, [count, mean, look, turns]: [&str; 4]| {
+        format!("{case:<F2L_LABEL_WIDTH$} {count:>3} {mean:>6} {look:>6} {turns:>5}")
+    };
+    let header = Line::from(entry("case", ["n", "mean", "look", "turns"])).dim();
+    let rows = stats.iter().take(rows).map(|stats| {
+        Line::from(entry(
+            &f2l::label(stats.case),
+            [
+                &stats.count.to_string(),
+                &format_ms(stats.mean),
+                &format_ms(stats.look),
+                &format!("{}.{}", stats.turns / 10, stats.turns % 10),
+            ],
+        ))
+    });
+    let lines: Vec<Line> = std::iter::once(header).chain(rows).collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The menu for choosing what scrambles are of, drawn over the middle of
@@ -1994,6 +2054,38 @@ mod tests {
         let screen = render(&app, 120, 40);
         assert!(screen.contains("R U R' U' F2 D"));
         assert!(screen.contains("scramble the cube, and its next turn starts the clock"));
+    }
+
+    #[test]
+    fn the_cases_of_f2l_a_smart_cube_has_seen_are_listed_slowest_first() {
+        let pair = |case, ms, look_ms, turns| f2l::Pair {
+            case,
+            ms,
+            look_ms,
+            turns,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut file, _) = SolveFile::open(dir.path().join("solves.txt")).unwrap();
+        let solves = vec![solve(30_000, Penalty::None)];
+        let pairs = [pair(27, 4_000, 1_000, 7), pair(14, 9_000, 5_500, 12)];
+        f2l::record(&mut file, solves[0].timestamp, &pairs);
+        let app = app_on(file, solves);
+
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("F2L cases"));
+        let listed: Vec<&str> = screen
+            .lines()
+            .filter(|line| line.contains("white"))
+            .collect();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].contains("white right · edge back, F up"));
+        assert!(listed[0].contains("1 9.00 5.50 12.0"), "{}", listed[0]);
+        assert!(listed[1].contains("white front · edge left, R up"));
+        assert!(listed[1].contains("1 4.00 1.00 7.0"), "{}", listed[1]);
+
+        // There is none without such solves.
+        let (app, _dir) = app_with(vec![solve(30_000, Penalty::None)]);
+        assert!(!render(&app, 120, 40).contains("F2L cases"));
     }
 
     #[test]
