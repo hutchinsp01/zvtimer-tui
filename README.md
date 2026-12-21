@@ -240,6 +240,27 @@ so there is time to put them back after an algorithm went astray.
 Everything else is as without a cube: which cases come up and how often,
 their stats, and the algorithm shown for a case being learnt.
 
+### Recognition
+
+A case's time runs from when it comes up, so it has two parts: telling which
+case it is, and doing its algorithm. The cube's first turn divides them. The
+time up to it is the case's recognition time, and is kept with the solve.
+Turning the top layer to line the case up counts as having recognised it.
+
+Between cases, the line under the clock says how the last solve divided,
+and the mean of each part over the session's solves that have them:
+
+    recognition 0.85 · execution 2.41
+    mean of 17: recognition 1.12 · execution 2.58
+
+The panel of cases gains a `reco` column: each case's mean recognition time
+over its latest 12 solves that have one, DNFs left out. Solves done at the
+keyboard have no recognition time, and nothing about them changes.
+
+The times are in the solves file under the property
+`zvtimerRecognitionTimes`, each under when its solve was done, which csTimer
+ignores.
+
 ### The whole cube
 
 With scrambles of the whole cube, the scramble is done on the cube as usual.
@@ -321,6 +342,7 @@ repeat interval, typically 15–45 ms.
 | `cases.rs`    | Both sets of cases: tags, stats, memories and weights       |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
 | `stages.rs`   | The four stages of a solve, told from a smart cube           |
+| `recognition.rs` | How long a smart cube's cases took to recognise           |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
 | `terminal.rs` | Terminal setup and teardown                                  |

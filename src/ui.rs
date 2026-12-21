@@ -16,6 +16,7 @@ use crate::app::{AlgPrompt, App, Confirm, NameFor, NamePrompt, Prompt, ScrambleM
 use crate::cases::{self, CaseSet};
 use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
+use crate::recognition;
 use crate::scramble::ScrambleType;
 use crate::smartcube::Status;
 use crate::solve::{Outcome, format_ms};
@@ -43,6 +44,8 @@ const CASES_MAX_ROWS: usize = 15;
 /// recent mean and how well it is remembered, and the gap before the next
 /// column.
 const CASE_COLUMN_WIDTH: u16 = 38;
+/// How much wider a column of cases is with their recognition times.
+const CASE_RECOGNITION_WIDTH: u16 = 7;
 /// How much of a case's name is shown when there is only one column.
 const CASE_NAME_WIDTH: usize = 18;
 /// The orange of a cube's stickers, which terminals have no name for.
@@ -68,7 +71,7 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
     // The cases being practised go under the clock, if there are any and
     // there is room.
     let (case_set, cases) = shown_cases(app);
-    let cases_layout = CasesLayout::fit(cases.len(), main);
+    let cases_layout = CasesLayout::fit(cases.len(), case_column_width(app, case_set), main);
     let cases_height = cases_layout.map_or(0, |layout| layout.rows as u16 + 3);
     let [clock_area, cases_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(cases_height)]).areas(main);
@@ -155,8 +158,13 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
             // Space does nothing while the keyboard is busy elsewhere.
             let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
             let ready = app.cube_ready();
-            if !busy && app.pattern().is_none() {
+            // Whole solves on a smart cube have stages, and its cases have
+            // recognition times.
+            if !busy {
                 stage_lines = stages::summary(app.file(), &app.solves);
+            }
+            if !busy && stage_lines.is_empty() {
+                stage_lines = recognition::summary(app.file(), &app.solves);
             }
             let hint = if busy {
                 ""
@@ -512,6 +520,18 @@ fn shown_cases(app: &App) -> (CaseSet, Vec<usize>) {
     (set, shown)
 }
 
+/// How wide a column of a set's cases is: wider if a smart cube has timed
+/// how long any of them took to recognise.
+fn case_column_width(app: &App, set: CaseSet) -> u16 {
+    let recognised = app.case_recognition(set).iter().any(Option::is_some);
+    CASE_COLUMN_WIDTH
+        + if recognised {
+            CASE_RECOGNITION_WIDTH
+        } else {
+            0
+        }
+}
+
 /// How the panel of cases is laid out: in columns, filled one after another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CasesLayout {
@@ -520,16 +540,16 @@ struct CasesLayout {
 }
 
 impl CasesLayout {
-    /// The layout for this many cases under a clock that has `area` to
-    /// share with them: as few columns as keep the rows to `CASES_MAX_ROWS`,
+    /// The layout for this many cases, in columns this wide, under a clock
+    /// that has `area` to share with them: as few columns as keep the rows to `CASES_MAX_ROWS`,
     /// and more rows than that if there is the height for them but not the
     /// width for the columns. `None` if there are no cases or no room.
-    fn fit(cases: usize, area: Rect) -> Option<Self> {
+    fn fit(cases: usize, column_width: u16, area: Rect) -> Option<Self> {
         let room = area.height.saturating_sub(CLOCK_MIN_HEIGHT + 3) as usize;
         if cases == 0 || room == 0 {
             return None;
         }
-        let max_columns = (area.width.saturating_sub(4) / CASE_COLUMN_WIDTH).max(1) as usize;
+        let max_columns = (area.width.saturating_sub(4) / column_width).max(1) as usize;
         let columns = cases.div_ceil(room.min(CASES_MAX_ROWS)).min(max_columns);
         let rows = cases.div_ceil(columns).min(room);
         Some(Self { columns, rows })
@@ -538,7 +558,8 @@ impl CasesLayout {
 
 /// How the solves of each case in `cases` have gone in this session: how
 /// many, how many of them DNFs, the best, the mean of them all, the mean of
-/// the latest, and the chance the case would be remembered now.
+/// the latest, the chance the case would be remembered now, and, if a smart
+/// cube has timed it, the mean time taken to recognise the case lately.
 fn draw_cases(
     frame: &mut Frame,
     app: &App,
@@ -566,20 +587,29 @@ fn draw_cases(
     } else {
         0
     };
-    let entry = |number: &str,
-                 name: &str,
-                 [solves, dnfs, best, mean, recent, recall]: [&str; 6]| {
-        let name = match name_width {
-            0 => String::new(),
-            width => format!(" {:<width$}", truncate(name, width)),
+    let column_width = case_column_width(app, set);
+    let recognised = column_width > CASE_COLUMN_WIDTH;
+    let entry =
+        |number: &str,
+         name: &str,
+         [solves, dnfs, best, mean, recent, recall, recognition]: [&str; 7]| {
+            let name = match name_width {
+                0 => String::new(),
+                width => format!(" {:<width$}", truncate(name, width)),
+            };
+            // Numbers line up on the right, and letters on the left.
+            let number = match set {
+                CaseSet::Oll => format!("{number:>2}"),
+                CaseSet::Pll => format!("{number:<2}"),
+            };
+            let recognition = match recognised {
+                true => format!(" {recognition:>6}"),
+                false => String::new(),
+            };
+            format!(
+                "{number}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6} {recall:>4}{recognition}"
+            )
         };
-        // Numbers line up on the right, and letters on the left.
-        let number = match set {
-            CaseSet::Oll => format!("{number:>2}"),
-            CaseSet::Pll => format!("{number:<2}"),
-        };
-        format!("{number}{name} {solves:>3} {dnfs:>3} {best:>6} {mean:>6} {recent:>6} {recall:>4}")
-    };
     let recent = format!("last{}", cases::RECENT);
     let count = |count: usize| match count {
         0 => String::new(),
@@ -591,10 +621,14 @@ fn draw_cases(
         None => String::new(),
     };
 
-    let width = CASE_COLUMN_WIDTH + name_width as u16;
+    let width = column_width + name_width as u16;
     let columns = Layout::horizontal(vec![Constraint::Length(width); layout.columns]).split(inner);
     for (column, &column_area) in cases.chunks(layout.rows).zip(columns.iter()) {
-        let header = entry("#", "case", ["n", "dnf", "best", "mean", &recent, "mem"]);
+        let header = entry(
+            "#",
+            "case",
+            ["n", "dnf", "best", "mean", &recent, "mem", "reco"],
+        );
         let header = Line::from(header).dim();
         let rows = column.iter().map(|&index| {
             let stats = app.case_stats(set)[index];
@@ -609,6 +643,7 @@ fn draw_cases(
                     &time(stats.mean),
                     &time(stats.recent),
                     &recall((set, case.number)),
+                    &time(app.case_recognition(set)[index]),
                 ],
             ))
         });
@@ -788,8 +823,9 @@ fn big_case_size(size: u16) -> (u16, u16) {
     if size < 2 {
         return (10, 5);
     }
-    // Three stickers and the gaps after them, between two bars.
-    (3 * (2 * size + 1) + 5, 3 * size + 2)
+    // Three stickers and the gaps after them, between two bars, which are
+    // a little over half as wide as a sticker and two rows deep.
+    (3 * (2 * size + 1) + 2 * (size + 1) + 1, 3 * size + 4)
 }
 
 /// A case seen from above, drawn large for doing on a smart cube: each
@@ -829,15 +865,15 @@ fn big_case_lines(set: CaseSet, cube: &kewb::CubieCube, size: u16) -> Vec<Line<'
     for row in 0..5 {
         // A row of the face is `size` rows of the screen, the last of them
         // filled only in its top half, which leaves a gap under it. A row
-        // of bars is one such half row.
-        let rows = if (1..4).contains(&row) { size } else { 1 };
+        // of bars is two rows of the screen, likewise.
+        let rows = if (1..4).contains(&row) { size } else { 2 };
         for part in 0..rows {
             let fill = if part + 1 == rows { "▀" } else { "█" };
             let spans = (0..5).flat_map(|column| {
                 let width = if (1..4).contains(&column) {
                     2 * size
                 } else {
-                    2
+                    size + 1
                 };
                 let cell = match colour(row, column) {
                     Some(colour) => Span::styled(fill.repeat(width), Style::new().fg(colour)),
@@ -1875,8 +1911,38 @@ mod tests {
         assert!(screen.contains("stops when solved"));
     }
 
-    /// Holds space and lets go, which brings a case up for a smart cube.
-    fn start_case(app: &mut App) {
+    #[test]
+    fn how_long_a_smart_cubes_cases_took_to_recognise_is_shown() {
+        use crate::smartcube::Update;
+        let case = CaseSet::Pll.labelled("T").unwrap();
+        let turns: Vec<String> = case.setup.iter().map(ToString::to_string).collect();
+        let (mut app, _dir) = app_with_cube(Some(&turns.join(" ")));
+        assert!(!render(&app, 140, 40).contains("reco"));
+
+        // The clock starts 400 ms from now. The first turn comes half a
+        // second later and the last 1.3 s after that.
+        let now = start_case(&mut app);
+        let alg = oll::face_turns(case.alg);
+        for (turns, at) in [(&alg[..1], 900), (&alg[..], 2200)] {
+            app.cube_update(Update::State {
+                cube: kewb::CubieCube::default().apply_moves(turns),
+                turned: true,
+                at: now + Duration::from_millis(at),
+            });
+        }
+        assert!(app.timer.is_idle());
+
+        let screen = render(&app, 140, 40);
+        assert!(screen.contains("recognition 0.50 · execution 1.30"));
+        let header = screen.lines().find(|line| line.contains("mem")).unwrap();
+        assert!(header.contains("reco"));
+        let row = screen.lines().find(|line| line.contains("│ T ")).unwrap();
+        assert!(row.contains("% 0.50"), "{row}");
+    }
+
+    /// Holds space from now for 400 ms and lets go, which brings a case up
+    /// for a smart cube. Returns when now was.
+    fn start_case(app: &mut App) -> Instant {
         let key = |kind| {
             Event::Key(KeyEvent::new_with_kind(
                 KeyCode::Char(' '),
@@ -1888,6 +1954,7 @@ mod tests {
         app.handle_event(key(KeyEventKind::Press), now);
         app.handle_event(key(KeyEventKind::Release), now + Duration::from_millis(400));
         assert!(app.timer.is_running());
+        now
     }
 
     #[test]
@@ -1932,6 +1999,6 @@ mod tests {
             lines.iter().filter(|line| !line.is_empty()).count()
         };
         assert_eq!(rows(50), 12);
-        assert_eq!(rows(16), 6);
+        assert_eq!(rows(17), 6);
     }
 }

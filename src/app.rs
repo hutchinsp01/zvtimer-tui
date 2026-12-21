@@ -16,6 +16,7 @@ use crate::algs::{self, Algs};
 use crate::cases::{self, CaseId, CaseSet, CaseStats, Memories};
 use crate::input::{HoldDetector, HoldEvent};
 use crate::judge::{self, Verdict};
+use crate::recognition;
 use crate::scramble::{ScrambleChoice, ScrambleKind, ScrambleQueue, ScrambleType};
 use crate::smartcube::{Link, Status, Update};
 use crate::solve::{Outcome, Penalty, Solve, merge_by_time};
@@ -44,8 +45,9 @@ const UNATTENDED_AFTER: Duration = Duration::from_secs(20);
 struct CubeSolve {
     /// Where the cube's pieces were when the solve began.
     from: CubieCube,
-    /// Whether the cube has been turned since.
-    turned: bool,
+    /// The time on the clock when the cube was first turned since, which
+    /// for a case is how long it took to recognise.
+    recognised: Option<Duration>,
     /// Whether the first two layers have been taken apart since, as any
     /// algorithm does on its way.
     begun: bool,
@@ -185,6 +187,10 @@ pub struct App {
     /// which decides how often each comes up. The sets are in the order of
     /// `CaseSet::ALL`.
     case_stats: [Vec<CaseStats>; 2],
+    /// The mean time taken to recognise each case of each set, over the
+    /// latest of the session's solves of it that a smart cube timed that
+    /// for.
+    case_recognition: [Vec<Option<u64>>; 2],
     /// How well the cases of each set are remembered, going by the
     /// session's solves.
     case_memories: [Memories; 2],
@@ -247,6 +253,7 @@ impl App {
             scramble_choice: ScrambleChoice::default(),
             solve_cases: Vec::new(),
             case_stats: CaseSet::ALL.map(|set| vec![CaseStats::default(); set.cases().len()]),
+            case_recognition: CaseSet::ALL.map(|set| vec![None; set.cases().len()]),
             case_memories: Default::default(),
             scramble_menu: None,
             algs: Algs::load(&file),
@@ -317,7 +324,7 @@ impl App {
         }
         // Nobody is there for a case that has never been turned.
         if let Some(solve) = self.cube_solve
-            && !solve.turned
+            && solve.recognised.is_none()
             && self.pattern().is_some()
             && now.saturating_duration_since(solve.last_turn) >= UNATTENDED_AFTER
         {
@@ -448,7 +455,7 @@ impl App {
                 if let Some(solve) = &mut self.cube_solve {
                     if turned {
                         solve.last_turn = at;
-                        solve.turned = true;
+                        solve.recognised = solve.recognised.or(self.timer.elapsed(at));
                     }
                     solve.begun |= verdict == Some(Verdict::Unfinished);
                 }
@@ -475,7 +482,7 @@ impl App {
     fn watch_cube(&mut self, from: CubieCube, at: Instant) {
         self.cube_solve = Some(CubeSolve {
             from,
-            turned: false,
+            recognised: None,
             begun: false,
             last_turn: at,
         });
@@ -627,6 +634,12 @@ impl App {
     /// order of the cases' numbers.
     pub fn case_stats(&self, set: CaseSet) -> &[CaseStats] {
         &self.case_stats[set.index()]
+    }
+
+    /// The mean time taken to recognise each case of a set, in order of
+    /// the cases' numbers, for those a smart cube has timed that for.
+    pub fn case_recognition(&self, set: CaseSet) -> &[Option<u64>] {
+        &self.case_recognition[set.index()]
     }
 
     /// The chance that a case would be remembered if it came up next, if
@@ -977,7 +990,11 @@ impl App {
     }
 
     fn finish_solve(&mut self, now: Instant, penalty: Penalty) {
-        self.cube_solve = None;
+        // A case shown to a smart cube was recognised by its first turn.
+        let recognised = match (self.pattern(), self.cube_solve.take()) {
+            (Some(_), Some(solve)) => solve.recognised,
+            _ => None,
+        };
         self.cube_rested = Some(now + CUBE_REST);
         let Some(elapsed) = self.timer.stop(now) else {
             return;
@@ -993,6 +1010,10 @@ impl App {
             && penalty == Penalty::None
         {
             stages::record(&mut self.file, timestamp, times);
+        }
+        if let Some(recognised) = recognised {
+            let ms = recognised.min(elapsed).as_millis() as u64;
+            recognition::record(&mut self.file, timestamp, ms);
         }
         self.solves.push(Solve {
             time_ms: elapsed.as_millis() as u64,
@@ -1208,6 +1229,21 @@ impl App {
                 );
                 cases::stats(set.cases().len(), of_cases)
             });
+        self.case_recognition = CaseSet::ALL.map(|set| {
+            let mut times = vec![Vec::new(); set.cases().len()];
+            for (solve, case) in self.solves.iter().zip(&self.solve_cases) {
+                if let Some((of, number)) = *case
+                    && of == set
+                    && solve.penalty != Penalty::Dnf
+                    && let Some(times) = times.get_mut(usize::from(number).wrapping_sub(1))
+                    && let Some(time) = recognition::time_of(&self.file, solve)
+                {
+                    times.push(time);
+                }
+            }
+            let mean = |times: &Vec<u64>| recognition::mean(times, cases::RECENT);
+            times.iter().map(mean).collect()
+        });
         self.case_memories =
             CaseSet::ALL.map(|set| {
                 let of_cases = self.solves.iter().zip(&self.solve_cases).filter_map(
@@ -2438,6 +2474,47 @@ mod tests {
         assert_eq!(h.saved(), h.app.solves);
         // The cube isn't solved, and needn't be.
         assert_ne!(cube, CubieCube::default());
+    }
+
+    #[test]
+    fn a_case_is_recognised_by_the_smart_cubes_first_turn() {
+        let (mut h, cube) = following_a_cube();
+        show_case(&mut h);
+        h.advance(ms(400));
+        h.turn(cube, T_PERM);
+        h.wait_for_scramble();
+
+        // Half a second passed before the first of the turns.
+        let time_of = |h: &Harness, solve| recognition::time_of(h.app.file(), &h.app.solves[solve]);
+        assert_eq!(time_of(&h, 0), Some(500));
+        assert_eq!(
+            recognition::summary(h.app.file(), &h.app.solves),
+            ["recognition 0.50 · execution 1.30"]
+        );
+        let (file, solves) = SolveFile::open(h.dir.path().join("solves.txt")).unwrap();
+        assert_eq!(recognition::time_of(&file, &solves[0]), Some(500));
+
+        let t = usize::from(CaseSet::Pll.labelled("T").unwrap().number) - 1;
+        assert_eq!(h.app.case_recognition(CaseSet::Pll)[t], Some(500));
+    }
+
+    #[test]
+    fn a_solve_without_a_smart_cube_has_no_recognition_time() {
+        let mut h = Harness::scrambling(&t_scramble());
+        h.send(press(' '));
+        h.advance(ms(400));
+        h.send(release(' '));
+        h.advance(ms(900));
+        h.send(press(' '));
+
+        assert_eq!(h.times(), ["0.90"]);
+        assert_eq!(recognition::time_of(h.app.file(), &h.app.solves[0]), None);
+        assert!(
+            h.app
+                .case_recognition(CaseSet::Pll)
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod input;
 mod judge;
 mod oll;
 mod pll;
+mod recognition;
 mod scramble;
 mod smartcube;
 mod solve;
