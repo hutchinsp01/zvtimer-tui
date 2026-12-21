@@ -294,11 +294,24 @@ skipped takes no time. The stages done so far are shown under the running
 clock, and between solves the stages of the newest solve are under its time,
 above the mean of each stage over the session.
 
+The four pairs of F2L are timed too, in the order they are done. A pair is
+done at the turn that first leaves that many pairs in their places beside the
+cross, so the first pair's time runs from the end of the cross and includes
+finding it. While F2L is being done, the line under the clock counts them
+off, as in `F2L 2/4…`, and between solves there are two more lines:
+
+    pairs 5.21 · 8.40 · 6.02 · 7.15
+    mean of 12: pairs 6.10 · 7.80 · 6.90 · 6.40
+
+A pair taken out again to put another in doesn't undo its time. Two pairs
+that go in on the same turn give the second a time of nothing.
+
 Solves timed from the keyboard, solves of a case and solves given up on have
 no stages.
 
 Stage times aren't part of a solve. They are all in the file's
-`zvtimerStageTimes` property, each under the solve's unix time. Deleting a
+`zvtimerStageTimes` property, each under the solve's unix time, and the pair
+times likewise in `zvtimerPairTimes`. Deleting a
 solve leaves its stage times behind, where nothing reads them.
 
 ## Solves file

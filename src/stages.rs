@@ -20,9 +20,15 @@ const COUNT: usize = NAMES.len();
 /// How long each stage of a solve took, in milliseconds.
 pub type Times = [u64; COUNT];
 
+/// How long each of the four pairs of the first two layers took, in the
+/// order they were done, in milliseconds. Together they are the F2L stage.
+pub type PairTimes = [u64; 4];
+
 /// The property holding the stage times of every solve that has them, each
 /// under the solve's timestamp.
 const TIMES: &str = "zvtimerStageTimes";
+/// The same for the times of the pairs.
+const PAIR_TIMES: &str = "zvtimerPairTimes";
 
 /// How far through its stages the solve in progress is, if it is one a
 /// smart cube is being watched through.
@@ -31,12 +37,27 @@ pub struct Stages {
     /// The time on the clock when each stage finished so far was first
     /// seen to be done. None while no solve is being watched.
     ends: Option<Vec<Duration>>,
+    /// The time on the clock when one pair, then two, and so on, were
+    /// first seen in place.
+    pair_ends: Vec<Duration>,
 }
 
 impl Stages {
     /// A solve that will be watched has started.
     pub fn begin(&mut self) {
         self.ends = Some(Vec::new());
+        self.pair_ends.clear();
+    }
+
+    /// With `elapsed` on the clock, this many pairs of the first two
+    /// layers were in place. A pair is done when that many are first seen,
+    /// whatever is taken out again later.
+    pub fn seen_pairs(&mut self, pairs: usize, elapsed: Duration) {
+        if self.ends.is_some() {
+            while self.pair_ends.len() < pairs.min(4) {
+                self.pair_ends.push(elapsed);
+            }
+        }
     }
 
     /// With `elapsed` on the clock, this many stages were done. A stage
@@ -51,19 +72,36 @@ impl Stages {
     }
 
     /// The clock was stopped with `elapsed` on it. Returns how long each
-    /// stage took, if the solve was being watched.
-    pub fn finish(&mut self, elapsed: Duration) -> Option<Times> {
+    /// stage took, and each pair of the first two layers, if the solve was
+    /// being watched.
+    pub fn finish(&mut self, elapsed: Duration) -> Option<(Times, PairTimes)> {
         let mut ends = self.ends.take()?;
         ends.resize(COUNT, elapsed);
+        // The pairs are done between the cross and the end of the first
+        // two layers, the last of them at that end.
+        let (cross, layers) = (ends[0], ends[1]);
+        let mut pair_ends = std::mem::take(&mut self.pair_ends);
+        pair_ends.truncate(3);
+        pair_ends.resize(4, layers);
+        let pair_ends = pair_ends.iter().map(|end| (*end).clamp(cross, layers));
         // Whole milliseconds on the clock at each end, so that the stages
-        // add up to exactly the solve's time.
-        let mut start = 0;
-        Some(std::array::from_fn(|stage| {
-            let end = ends[stage].as_millis() as u64;
-            let time = end.saturating_sub(start);
-            start = end;
-            time
-        }))
+        // add up to exactly the solve's time, and the pairs to their stage.
+        let lengths = |start: Duration, ends: &[Duration]| -> Vec<u64> {
+            let mut start = start.as_millis() as u64;
+            let length = |end: &Duration| {
+                let end = end.as_millis() as u64;
+                let time = end.saturating_sub(start);
+                start = start.max(end);
+                time
+            };
+            ends.iter().map(length).collect()
+        };
+        let pairs = lengths(cross, &pair_ends.collect::<Vec<_>>());
+        let stages = lengths(Duration::ZERO, &ends);
+        Some((
+            std::array::from_fn(|stage| stages[stage]),
+            std::array::from_fn(|pair| pairs[pair]),
+        ))
     }
 
     /// What to show under the running clock: the stages done, and the one
@@ -77,7 +115,12 @@ impl Stages {
             parts.push(format!("{name} {}", format_ms(time)));
             start = end;
         }
-        parts.push(format!("{}…", NAMES[ends.len().min(COUNT - 1)]));
+        // The pairs are counted off through the first two layers.
+        let doing = NAMES[ends.len().min(COUNT - 1)];
+        parts.push(match ends.len() {
+            1 => format!("{doing} {}/4…", self.pair_ends.len().min(3)),
+            _ => format!("{doing}…"),
+        });
         Some(parts.join(" · "))
     }
 }
@@ -91,6 +134,34 @@ pub fn record(file: &mut SolveFile, timestamp: i64, times: Times) {
     };
     all.insert(timestamp.to_string(), json!(times));
     file.set_property(TIMES, Value::Object(all));
+}
+
+/// Keeps the pair times of the solve done at `timestamp`, likewise.
+pub fn record_pairs(file: &mut SolveFile, timestamp: i64, times: PairTimes) {
+    let mut all = match file.property(PAIR_TIMES) {
+        Some(Value::Object(all)) => all.clone(),
+        _ => Default::default(),
+    };
+    all.insert(timestamp.to_string(), json!(times));
+    file.set_property(PAIR_TIMES, Value::Object(all));
+}
+
+/// How long each pair of a solve's first two layers took, if the solve was
+/// timed in stages since pairs were.
+pub fn pair_times_of(file: &SolveFile, solve: &Solve) -> Option<PairTimes> {
+    let stages = times_of(file, solve)?;
+    let stored = file
+        .property(PAIR_TIMES)?
+        .get(solve.timestamp.to_string())?;
+    let stored = stored.as_array()?;
+    if stored.len() != 4 {
+        return None;
+    }
+    let mut times = [0; 4];
+    for (time, stored) in times.iter_mut().zip(stored) {
+        *time = stored.as_u64()?;
+    }
+    (times.iter().sum::<u64>() == stages[1]).then_some(times)
 }
 
 /// How long each stage of a solve took, if it was timed in stages.
@@ -137,6 +208,26 @@ pub fn summary(file: &SolveFile, solves: &[Solve]) -> Vec<String> {
         });
         lines.push(format!("mean of {count}: {}", line(means)));
     }
+
+    // The pairs of the first two layers, for the solves that have them.
+    let pairs = |times: PairTimes| {
+        let parts: Vec<String> = times.into_iter().map(format_ms).collect();
+        format!("pairs {}", parts.join(" · "))
+    };
+    if let Some(times) = solves.last().and_then(|solve| pair_times_of(file, solve)) {
+        lines.push(pairs(times));
+    }
+    let timed: Vec<PairTimes> = solves
+        .iter()
+        .filter(|solve| solve.penalty != Penalty::Dnf)
+        .filter_map(|solve| pair_times_of(file, solve))
+        .collect();
+    if timed.len() > 1 {
+        let count = timed.len() as u64;
+        let means =
+            std::array::from_fn(|pair| timed.iter().map(|times| times[pair]).sum::<u64>() / count);
+        lines.push(format!("mean of {count}: {}", pairs(means)));
+    }
     lines
 }
 
@@ -181,7 +272,10 @@ mod tests {
 
         stages.seen(0, ms(1_000));
         stages.seen(1, ms(4_000));
-        assert_eq!(stages.running_hint().as_deref(), Some("cross 4.00 · F2L…"));
+        assert_eq!(
+            stages.running_hint().as_deref(),
+            Some("cross 4.00 · F2L 0/4…")
+        );
         // An algorithm takes the layers apart on its way.
         stages.seen(2, ms(24_500));
         stages.seen(1, ms(25_000));
@@ -192,12 +286,64 @@ mod tests {
         );
         stages.seen(4, ms(38_123));
         assert_eq!(
-            stages.finish(ms(38_123)),
+            stages.finish(ms(38_123)).map(|(stages, _)| stages),
             Some([4_000, 20_500, 5_500, 8_123])
         );
 
         // The next solve is not watched until it is said to be.
         assert_eq!(stages.finish(ms(10_000)), None);
+    }
+
+    #[test]
+    fn each_pair_is_done_when_that_many_are_first_in_place() {
+        let mut stages = Stages::default();
+        stages.begin();
+        // A pair put in before the cross is finished waits for it.
+        stages.seen(1, ms(4_000));
+        stages.seen_pairs(1, ms(4_000));
+        stages.seen_pairs(2, ms(10_000));
+        assert_eq!(
+            stages.running_hint().as_deref(),
+            Some("cross 4.00 · F2L 2/4…")
+        );
+        // One taken out again to put the third in.
+        stages.seen_pairs(1, ms(12_000));
+        stages.seen_pairs(3, ms(19_500));
+        stages.seen_pairs(4, ms(24_000));
+        stages.seen(2, ms(24_000));
+        stages.seen(3, ms(30_000));
+
+        let (times, pairs) = stages.finish(ms(36_000)).unwrap();
+        assert_eq!(times, [4_000, 20_000, 6_000, 6_000]);
+        assert_eq!(pairs, [0, 6_000, 9_500, 4_500]);
+
+        // Pairs seen in an earlier solve are not this one's.
+        stages.begin();
+        stages.seen(2, ms(9_000));
+        let (times, pairs) = stages.finish(ms(15_000)).unwrap();
+        assert_eq!(times, [9_000, 0, 6_000, 0]);
+        assert_eq!(pairs, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pair_times_are_kept_with_the_stage_times_they_add_up_to() {
+        let (mut file, _dir) = file();
+        let solve = solve(30_000, 100);
+        record_pairs(&mut file, 100, [1_000, 6_000, 9_000, 4_000]);
+        assert_eq!(pair_times_of(&file, &solve), None, "it has no stages");
+
+        record(&mut file, 100, [4_000, 20_000, 0, 6_000]);
+        assert_eq!(
+            pair_times_of(&file, &solve),
+            Some([1_000, 6_000, 9_000, 4_000])
+        );
+        assert_eq!(
+            summary(&file, &[solve]),
+            [
+                "cross 4.00 · F2L 20.00 · OLL 0.00 · PLL 6.00",
+                "pairs 1.00 · 6.00 · 9.00 · 4.00",
+            ]
+        );
     }
 
     #[test]
@@ -208,7 +354,10 @@ mod tests {
         // The last pair went in with the last layer already oriented.
         stages.seen(3, ms(20_000));
 
-        assert_eq!(stages.finish(ms(26_000)), Some([4_000, 16_000, 0, 6_000]));
+        assert_eq!(
+            stages.finish(ms(26_000)).map(|(stages, _)| stages),
+            Some([4_000, 16_000, 0, 6_000])
+        );
     }
 
     #[test]

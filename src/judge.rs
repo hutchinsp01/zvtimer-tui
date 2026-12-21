@@ -98,6 +98,30 @@ pub fn stages_done(cube: &CubieCube) -> usize {
     views(cube).iter().map(done).max().unwrap_or(0)
 }
 
+/// How many of the four pairs of the first two layers are in their places
+/// beside a finished cross, a pair being a corner of the cross's layer and
+/// the edge above it. The cross may be on any face.
+pub fn pairs_done(cube: &CubieCube) -> usize {
+    let solved = CubieCube::default();
+    // Where kewb keeps the corner and the edge of each pair.
+    const PAIRS: [(usize, usize); 4] = [(4, 3), (5, 2), (6, 1), (7, 0)];
+    let done = |cube: &CubieCube| {
+        let cross = cube.ep[8..] == solved.ep[8..] && cube.eo[8..] == solved.eo[8..];
+        let paired = |&&(corner, edge): &&(usize, usize)| {
+            cube.cp[corner] == solved.cp[corner]
+                && cube.co[corner] == solved.co[corner]
+                && cube.ep[edge] == solved.ep[edge]
+                && cube.eo[edge] == solved.eo[edge]
+        };
+        if cross {
+            PAIRS.iter().filter(paired).count()
+        } else {
+            0
+        }
+    };
+    views(cube).iter().map(done).max().unwrap_or(0)
+}
+
 /// Whether the first two layers are solved whichever layer is taken to be
 /// the last, which is when a cube is fit to start a case from.
 pub fn is_tidy(cube: &CubieCube) -> bool {
@@ -346,6 +370,20 @@ mod tests {
         // Held as the cube itself sees things, it was another way.
         assert!(!solving_ways(CaseSet::Pll, &state, &after(case.alg)).contains(&usual));
         assert!(solving_ways(CaseSet::Pll, &state, &after("R U R'")).is_empty());
+    }
+
+    #[test]
+    fn pairs_are_counted_beside_a_finished_cross() {
+        assert_eq!(pairs_done(&CubieCube::default()), 4);
+        // An algorithm of the last layer leaves them alone.
+        assert_eq!(pairs_done(&after("R U R' U R U2 R'")), 4);
+        // One pair taken out, and then another.
+        assert_eq!(pairs_done(&after("R U R'")), 3);
+        assert_eq!(pairs_done(&after("R U R' U L' U' L")), 2);
+        // Whichever face the cross is on.
+        assert_eq!(pairs_done(&after("x2 y R U R'")), 3);
+        // Without the cross there are none to speak of.
+        assert_eq!(pairs_done(&after("R U R' D R")), 0);
     }
 
     #[test]

@@ -461,6 +461,7 @@ impl App {
                 if self.cube_solve.is_some() {
                     let elapsed = self.timer.elapsed(at).unwrap_or_default();
                     self.stages.seen(judge::stages_done(&cube), elapsed);
+                    self.stages.seen_pairs(judge::pairs_done(&cube), elapsed);
                 }
                 let verdict = self.verdict();
                 if let Some(solve) = &mut self.cube_solve {
@@ -501,6 +502,8 @@ impl App {
             // A stage the scramble left done takes no time.
             self.stages.begin();
             self.stages.seen(judge::stages_done(&from), Duration::ZERO);
+            self.stages
+                .seen_pairs(judge::pairs_done(&from), Duration::ZERO);
         }
     }
 
@@ -1017,10 +1020,11 @@ impl App {
             .unwrap_or_default();
         let timestamp = unix_time();
         // A solve that was given up on didn't get through its stages.
-        if let Some(times) = self.stages.finish(elapsed)
+        if let Some((times, pairs)) = self.stages.finish(elapsed)
             && penalty == Penalty::None
         {
             stages::record(&mut self.file, timestamp, times);
+            stages::record_pairs(&mut self.file, timestamp, pairs);
         }
         if let Some(recognised) = recognised {
             let ms = recognised.min(elapsed).as_millis() as u64;
@@ -2727,8 +2731,42 @@ mod tests {
         assert_eq!(h.times(), ["0.70"]);
         let stages = Some([0, 0, 600, 100]);
         assert_eq!(stages::times_of(h.app.file(), &h.app.solves[0]), stages);
+        let pairs = Some([0, 0, 0, 0]);
+        assert_eq!(stages::pair_times_of(h.app.file(), &h.app.solves[0]), pairs);
         let (file, solves) = SolveFile::open(h.dir.path().join("solves.txt")).unwrap();
         assert_eq!(stages::times_of(&file, &solves[0]), stages);
+    }
+
+    #[test]
+    fn the_pairs_of_a_whole_solve_on_a_smart_cube_are_timed() {
+        // Two pairs out, with the cross done.
+        let scramble = "L' U L U' R U' R'";
+        let mut h = Harness::scrambling(scramble);
+        let cube = CubieCube::default();
+        h.cube(cube, false);
+        let cube = h.turn(cube, scramble);
+        assert_eq!(judge::pairs_done(&cube), 2);
+        h.advance(ms(3000));
+
+        // Three turns put one pair back, and four more the other.
+        let cube = h.turn(cube, "R U R'");
+        assert_eq!(
+            h.app.stages.running_hint().as_deref(),
+            Some("cross 0.00 · F2L 3/4…")
+        );
+        h.turn(cube, "U L' U' L");
+
+        assert_eq!(h.times(), ["0.60"]);
+        let solve = &h.app.solves[0];
+        assert_eq!(
+            stages::times_of(h.app.file(), solve),
+            Some([0, 500, 0, 100])
+        );
+        assert_eq!(
+            stages::pair_times_of(h.app.file(), solve),
+            // With a turn to go, the last pair is in but for lining up.
+            Some([0, 0, 200, 300])
+        );
     }
 
     #[test]
