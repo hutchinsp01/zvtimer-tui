@@ -1,14 +1,10 @@
-//! Timing a solve in four stages: cross, F2L, OLL and PLL.
+//! The four stages of a solve: cross, F2L, OLL and PLL.
 //!
-//! A session can have this turned on. Then every key press while the clock
-//! runs ends a stage, and only the one that ends the last stage stops it.
-//!
-//! This is kept apart from the rest so that it can be taken out again.
-//! Nothing about a solve itself changes: a session's setting is in its
-//! `opt`, and the stage times of every solve are together in one of the
-//! file's properties, under when the solve was done. To remove it, delete
-//! this file and the lines marked `stages` in `main.rs`, `app.rs` and
-//! `ui.rs`.
+//! A smart cube says where its pieces are after every turn, so when each
+//! stage of a whole solve was finished can be seen without anything being
+//! pressed. Nothing about a solve itself changes: the stage times of every
+//! solve that has them are together in one of the file's properties, under
+//! when the solve was done.
 
 use std::time::Duration;
 
@@ -24,71 +20,41 @@ const COUNT: usize = NAMES.len();
 /// How long each stage of a solve took, in milliseconds.
 pub type Times = [u64; COUNT];
 
-/// Where a session's `opt` says that its solves are timed in stages.
-const ENABLED: &str = "zvtimerStages";
 /// The property holding the stage times of every solve that has them, each
 /// under the solve's timestamp.
 const TIMES: &str = "zvtimerStageTimes";
-/// A press this soon after another is taken to be the same one: a key held
-/// a moment too long repeats, and where the terminal doesn't report
-/// releases a repeat looks like another press.
-const MIN_GAP: Duration = Duration::from_millis(500);
 
-/// Whether the current session is timed in stages, and how far through
-/// them the solve in progress is.
+/// How far through its stages the solve in progress is, if it is one a
+/// smart cube is being watched through.
 #[derive(Debug, Default)]
 pub struct Stages {
-    enabled: bool,
-    /// The time on the clock when each stage finished so far was ended.
-    ends: Vec<Duration>,
-    /// The time on the clock at the last press, counted or not.
-    last_press: Option<Duration>,
+    /// The time on the clock when each stage finished so far was first
+    /// seen to be done. None while no solve is being watched.
+    ends: Option<Vec<Duration>>,
 }
 
 impl Stages {
-    pub fn enabled(&self) -> bool {
-        self.enabled
+    /// A solve that will be watched has started.
+    pub fn begin(&mut self) {
+        self.ends = Some(Vec::new());
     }
 
-    /// Takes the setting from the file's current session. Call whenever
-    /// that may have changed.
-    pub fn sync(&mut self, file: &SolveFile) {
-        self.enabled = file.session_setting(ENABLED) == Some(&json!(true));
-    }
-
-    /// Turns stages on or off for the file's current session.
-    pub fn toggle(&mut self, file: &mut SolveFile) {
-        let setting = (!self.enabled).then(|| json!(true));
-        file.set_session_setting(ENABLED, setting);
-        self.sync(file);
-    }
-
-    /// A key was pressed with `elapsed` on the running clock. Returns
-    /// whether that stops the clock, which it always does with stages off.
-    pub fn press(&mut self, elapsed: Duration) -> bool {
-        if !self.enabled {
-            return true;
+    /// With `elapsed` on the clock, this many stages were done. A stage
+    /// ends when it is first seen done, whatever is taken apart again
+    /// later, and one that was never seen undone took no time.
+    pub fn seen(&mut self, done: usize, elapsed: Duration) {
+        if let Some(ends) = &mut self.ends {
+            while ends.len() < done.min(COUNT - 1) {
+                ends.push(elapsed);
+            }
         }
-        let last_press = self.last_press.replace(elapsed);
-        if last_press.is_some_and(|last| elapsed.saturating_sub(last) < MIN_GAP) {
-            return false;
-        }
-        if self.ends.len() + 1 < COUNT {
-            self.ends.push(elapsed);
-            return false;
-        }
-        true
     }
 
     /// The clock was stopped with `elapsed` on it. Returns how long each
-    /// stage took, if the solve was timed in stages.
+    /// stage took, if the solve was being watched.
     pub fn finish(&mut self, elapsed: Duration) -> Option<Times> {
-        let mut ends = std::mem::take(&mut self.ends);
-        self.last_press = None;
-        ends.push(elapsed);
-        if !self.enabled || ends.len() != COUNT {
-            return None;
-        }
+        let mut ends = self.ends.take()?;
+        ends.resize(COUNT, elapsed);
         // Whole milliseconds on the clock at each end, so that the stages
         // add up to exactly the solve's time.
         let mut start = 0;
@@ -101,20 +67,17 @@ impl Stages {
     }
 
     /// What to show under the running clock: the stages done, and the one
-    /// being timed. Nothing with stages off.
+    /// being done. Nothing unless the solve is being watched.
     pub fn running_hint(&self) -> Option<String> {
-        if !self.enabled {
-            return None;
-        }
+        let ends = self.ends.as_ref()?;
         let mut start = Duration::ZERO;
         let mut parts: Vec<String> = Vec::new();
-        for (name, &end) in NAMES.iter().zip(&self.ends) {
+        for (name, &end) in NAMES.iter().zip(ends) {
             let time = end.saturating_sub(start).as_millis() as u64;
             parts.push(format!("{name} {}", format_ms(time)));
             start = end;
         }
-        let current = NAMES[self.ends.len().min(COUNT - 1)];
-        parts.push(format!("{current}: any key when done"));
+        parts.push(format!("{}…", NAMES[ends.len().min(COUNT - 1)]));
         Some(parts.join(" · "))
     }
 }
@@ -201,102 +164,51 @@ mod tests {
         }
     }
 
-    fn on() -> Stages {
-        Stages {
-            enabled: true,
-            ..Stages::default()
-        }
-    }
-
     #[test]
-    fn with_stages_off_any_press_stops_the_clock() {
+    fn a_solve_that_is_not_watched_has_no_stages() {
         let mut stages = Stages::default();
 
-        assert!(stages.press(ms(12_000)));
-        assert_eq!(stages.finish(ms(12_000)), None);
+        stages.seen(2, ms(5_000));
         assert_eq!(stages.running_hint(), None);
+        assert_eq!(stages.finish(ms(12_000)), None);
     }
 
     #[test]
-    fn the_fourth_press_stops_the_clock_and_the_stages_add_up() {
-        let mut stages = on();
+    fn each_stage_ends_when_it_is_first_seen_done() {
+        let mut stages = Stages::default();
+        stages.begin();
+        assert_eq!(stages.running_hint().as_deref(), Some("cross…"));
 
-        assert!(!stages.press(ms(4_000)));
-        assert!(!stages.press(ms(24_500)));
-        assert!(!stages.press(ms(30_000)));
-        assert!(stages.press(ms(38_123)));
+        stages.seen(0, ms(1_000));
+        stages.seen(1, ms(4_000));
+        assert_eq!(stages.running_hint().as_deref(), Some("cross 4.00 · F2L…"));
+        // An algorithm takes the layers apart on its way.
+        stages.seen(2, ms(24_500));
+        stages.seen(1, ms(25_000));
+        stages.seen(3, ms(30_000));
+        assert_eq!(
+            stages.running_hint().as_deref(),
+            Some("cross 4.00 · F2L 20.50 · OLL 5.50 · PLL…")
+        );
+        stages.seen(4, ms(38_123));
         assert_eq!(
             stages.finish(ms(38_123)),
             Some([4_000, 20_500, 5_500, 8_123])
         );
 
-        // The next solve starts from the cross again.
-        assert!(!stages.press(ms(3_000)));
-        assert_eq!(
-            stages.running_hint().as_deref(),
-            Some("cross 3.00 · F2L: any key when done")
-        );
+        // The next solve is not watched until it is said to be.
+        assert_eq!(stages.finish(ms(10_000)), None);
     }
 
     #[test]
-    fn a_press_right_after_another_is_not_counted() {
-        let mut stages = on();
-
-        // A key held down repeats for as long as it is held.
-        assert!(!stages.press(ms(4_000)));
-        assert!(!stages.press(ms(4_400)));
-        assert!(!stages.press(ms(4_450)));
-        assert!(!stages.press(ms(4_500)));
-        assert_eq!(
-            stages.running_hint().as_deref(),
-            Some("cross 4.00 · F2L: any key when done")
-        );
-
-        assert!(!stages.press(ms(20_000)));
-        assert!(!stages.press(ms(26_000)));
-        assert!(!stages.press(ms(26_100)));
-        assert!(stages.press(ms(33_000)));
-    }
-
-    #[test]
-    fn the_hint_names_the_stage_being_timed() {
-        let mut stages = on();
-        assert_eq!(
-            stages.running_hint().as_deref(),
-            Some("cross: any key when done")
-        );
-
-        stages.press(ms(4_000));
-        stages.press(ms(24_000));
-        stages.press(ms(30_000));
-        assert_eq!(
-            stages.running_hint().as_deref(),
-            Some("cross 4.00 · F2L 20.00 · OLL 6.00 · PLL: any key when done")
-        );
-    }
-
-    #[test]
-    fn the_setting_belongs_to_the_session() {
-        let (mut file, _dir) = file();
+    fn a_stage_that_was_skipped_took_no_time() {
         let mut stages = Stages::default();
-        stages.sync(&file);
-        assert!(!stages.enabled());
+        stages.begin();
+        stages.seen(1, ms(4_000));
+        // The last pair went in with the last layer already oriented.
+        stages.seen(3, ms(20_000));
 
-        stages.toggle(&mut file);
-        assert!(stages.enabled());
-
-        // A new session starts with the settings of the one it was made
-        // from, and from then on has its own.
-        let first = file.current();
-        file.create("other");
-        stages.sync(&file);
-        assert!(stages.enabled());
-        stages.toggle(&mut file);
-        assert!(!stages.enabled());
-
-        file.switch_to(first).unwrap();
-        stages.sync(&file);
-        assert!(stages.enabled());
+        assert_eq!(stages.finish(ms(26_000)), Some([4_000, 16_000, 0, 6_000]));
     }
 
     #[test]

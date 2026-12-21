@@ -1,10 +1,13 @@
 mod algs;
 mod app;
 mod cases;
+mod gan;
 mod input;
+mod judge;
 mod oll;
 mod pll;
 mod scramble;
+mod smartcube;
 mod solve;
 mod stages;
 mod stats;

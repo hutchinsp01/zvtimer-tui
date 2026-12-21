@@ -44,20 +44,24 @@ pub fn case(number: u8) -> Option<&'static OllCase> {
 /// layers solved and the last layer not yet oriented.
 pub fn identify(scramble: &str) -> Option<u8> {
     let cube = CubieCube::from(&scramble_from_str(scramble).ok()?);
-    let solved = CubieCube::default();
-    let first_two_layers_solved = cube.cp[4..] == solved.cp[4..]
-        && cube.co[4..] == solved.co[4..]
-        && cube.ep[..4] == solved.ep[..4]
-        && cube.ep[8..] == solved.ep[8..]
-        && cube.eo[..4] == solved.eo[..4]
-        && cube.eo[8..] == solved.eo[8..];
-    if !first_two_layers_solved {
+    if !first_two_layers_solved(&cube) {
         return None;
     }
     // The case may be any way round.
     let seen = turnings(&diagram(&cube));
     let case = cases().iter().find(|case| seen.contains(&case.diagram))?;
     Some(case.number)
+}
+
+/// Whether everything but the top layer is solved.
+pub fn first_two_layers_solved(cube: &CubieCube) -> bool {
+    let solved = CubieCube::default();
+    cube.cp[4..] == solved.cp[4..]
+        && cube.co[4..] == solved.co[4..]
+        && cube.ep[..4] == solved.ep[..4]
+        && cube.ep[8..] == solved.ep[8..]
+        && cube.eo[..4] == solved.eo[..4]
+        && cube.eo[8..] == solved.eo[8..]
 }
 
 static CASES: LazyLock<Vec<OllCase>> = LazyLock::new(|| {
@@ -257,7 +261,7 @@ pub fn inverse(moves: &[Move]) -> Vec<Move> {
 
 /// The top layer of `cube` seen from above: true where a sticker has the
 /// top face's colour.
-fn diagram(cube: &CubieCube) -> Diagram {
+pub fn diagram(cube: &CubieCube) -> Diagram {
     top_layer(cube).map(|row| row.map(|sticker| sticker == Some(Color::U)))
 }
 

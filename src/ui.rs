@@ -17,6 +17,7 @@ use crate::cases::{self, CaseSet};
 use crate::oll::{self, Diagram};
 use crate::pll::{self, Picture};
 use crate::scramble::ScrambleType;
+use crate::smartcube::Status;
 use crate::solve::{Outcome, format_ms};
 use crate::stages;
 use crate::storage::SessionId;
@@ -101,8 +102,22 @@ pub fn draw(frame: &mut Frame, app: &App, now: Instant) {
 
 fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
     let scramble = match &app.scramble {
+        // A case is shown to a smart cube, not scrambled to.
+        Some(_) if app.pattern().is_some() => {
+            Line::from("no scramble needed: do the case shown below on the cube, as it is").dim()
+        }
         Some(scramble) => Line::from(scramble.as_str()).bold(),
         None => Line::from("generating scramble…").dim(),
+    };
+    let cube = match &app.cube_status {
+        None => String::new(),
+        Some(Status::Looking) => " cube: looking… ".to_owned(),
+        Some(Status::Connecting(name)) => format!(" cube: connecting to {name}… "),
+        Some(Status::Connected(name)) => match app.cube_battery {
+            Some(level) => format!(" cube: {name} · battery {level}% "),
+            None => format!(" cube: {name} "),
+        },
+        Some(Status::Lost(why)) => format!(" cube: {why} "),
     };
     let choice = &app.scramble_choice;
     let title = match choice.practised() {
@@ -111,11 +126,14 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
         Some((set, [case])) => format!(" Scramble · {} ", cases::tag((set, *case))),
         Some((set, cases)) => format!(" Scramble · {} · {} cases ", set.name(), cases.len()),
     };
-    let block = Block::bordered().title(title).title_bottom(
-        Line::from(format!(" {} ", display_path(app.file().path())))
-            .dim()
-            .right_aligned(),
-    );
+    let block = Block::bordered()
+        .title(title)
+        .title_bottom(Line::from(cube).dim())
+        .title_bottom(
+            Line::from(format!(" {} ", display_path(app.file().path())))
+                .dim()
+                .right_aligned(),
+        );
     let paragraph = Paragraph::new(scramble)
         .centered()
         .wrap(Wrap { trim: true })
@@ -125,7 +143,7 @@ fn draw_scramble(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The big time readout and the hint underneath it.
 fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
-    // stages: what there is to say about them goes under the hint.
+    // What there is to say about the stages of solves goes under the hint.
     let mut stage_lines = Vec::new();
     let (text, style, hint) = match app.timer.state() {
         TimerState::Idle => {
@@ -135,15 +153,31 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
             };
             // Space does nothing while the keyboard is busy elsewhere.
             let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
+            let ready = app.cube_ready();
+            if !busy && app.pattern().is_none() {
+                stage_lines = stages::summary(app.file(), &app.solves);
+            }
             let hint = if busy {
                 ""
-            } else if app.stages.enabled() {
-                stage_lines = stages::summary(app.file(), &app.solves);
-                "stages on · hold space, then release to start"
+            } else if app.pattern().is_some() && ready {
+                "do this case on the cube · its first turn starts the clock"
+            } else if app.pattern().is_some() {
+                "solve the cube's first two layers to carry on"
+            } else if ready {
+                "scrambled · the cube's first turn starts the clock"
+            } else if app.cube_live() {
+                "scramble the cube, and its next turn starts the clock"
             } else {
                 "hold space, then release to start"
             };
-            (text, Style::new(), hint)
+            // Green as when space has been held long enough: the next thing
+            // done starts the clock.
+            let style = if ready && app.pattern().is_none() {
+                Style::new().fg(Color::Green)
+            } else {
+                Style::new()
+            };
+            (text, style, hint)
         }
         TimerState::Holding { .. } => (format_ms(0), Style::new().fg(Color::Red), "keep holding…"),
         TimerState::Ready => (
@@ -154,10 +188,10 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         TimerState::Running { .. } => {
             let elapsed = app.timer.elapsed(now).unwrap_or_default();
             stage_lines.extend(app.stages.running_hint());
-            let hint = if stage_lines.is_empty() {
-                "any key to stop"
+            let hint = if app.cube_judging() {
+                "stops when solved · any key to give up · esc to throw away"
             } else {
-                ""
+                "any key to stop"
             };
             (format_ms(elapsed.as_millis() as u64), Style::new(), hint)
         }
@@ -174,16 +208,36 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         ])
     });
     let help_height = if help.is_some() { 2 } else { 0 };
+    // The case to do on a smart cube, turned as it is to be solved.
+    let busy = app.prompt.is_some() || app.picker.is_some() || app.scramble_menu.is_some();
+    let pattern = app
+        .pattern()
+        .filter(|_| !busy)
+        .map(|((set, _), cube)| match set {
+            CaseSet::Oll => diagram_lines(&oll::diagram(&cube)),
+            CaseSet::Pll => picture_lines(&oll::top_layer(&cube)),
+        });
+    let pattern_height = pattern.as_ref().map_or(0, |lines| lines.len() as u16 + 1);
     let stage_height = stage_lines.len() as u16;
     let room_for_time = Rect {
-        height: area.height.saturating_sub(stage_height + help_height),
+        height: area
+            .height
+            .saturating_sub(stage_height + help_height + pattern_height),
         ..area
     };
     let (time, time_height) = big_time(&text, style, room_for_time);
-    let [time_area, _, hint_area, help_area, stages_area] = Layout::vertical([
+    let [
+        time_area,
+        _,
+        hint_area,
+        pattern_area,
+        help_area,
+        stages_area,
+    ] = Layout::vertical([
         Constraint::Length(time_height),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(pattern_height),
         Constraint::Length(help_height),
         Constraint::Length(stage_height),
     ])
@@ -197,6 +251,12 @@ fn draw_clock(frame: &mut Frame, app: &App, now: Instant, area: Rect) {
         None => frame.render_widget(Line::from(text).style(style).bold().centered(), time_area),
     }
     frame.render_widget(Line::from(hint).dim().centered(), hint_area);
+    if let Some(pattern) = pattern {
+        // A line's gap under the hint.
+        let [_, pattern_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(pattern_area);
+        frame.render_widget(Paragraph::new(pattern).centered(), pattern_area);
+    }
     if let Some(help) = help {
         // A line's gap under the hint.
         let [_, help_area] = Layout::vertical([Constraint::Length(1); 2]).areas(help_area);
@@ -801,8 +861,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             })
             .dim()
         }
+        (None, None) if app.cube_live() => Line::from(
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next · s sessions · t scramble · b drop cube · z cube is solved · q quit",
+        )
+        .dim(),
         (None, None) => Line::from(
-            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · t scramble · m stages · q quit",
+            " ↑↓ select · 2 +2 · d DNF · x delete · n next · p split · s sessions · t scramble · b cube · q quit",
         )
         .dim(),
     };
@@ -1686,5 +1750,59 @@ mod tests {
                 render(&app, width, height);
             }
         }
+    }
+
+    /// An app following a smart cube that is solved.
+    fn app_with_cube(scramble: Option<&str>) -> (App, tempfile::TempDir) {
+        use crate::smartcube::Update;
+        let (mut app, dir) = app_with(vec![]);
+        if let Some(scramble) = scramble {
+            app.scramble = Some(scramble.to_owned());
+        }
+        app.cube_update(Update::Status(Status::Connected("GAN16ui_FF89".into())));
+        app.cube_update(Update::Battery(80));
+        app.cube_update(Update::State {
+            cube: kewb::CubieCube::default(),
+            turned: false,
+            at: Instant::now(),
+        });
+        (app, dir)
+    }
+
+    #[test]
+    fn a_case_is_shown_for_a_smart_cube_rather_than_scrambled_to() {
+        let case = CaseSet::Pll.labelled("T").unwrap();
+        let turns: Vec<String> = case.setup.iter().map(ToString::to_string).collect();
+        let scramble = turns.join(" ");
+        let (app, _dir) = app_with_cube(Some(&scramble));
+
+        let screen = render(&app, 120, 40);
+        println!("{screen}");
+        assert!(screen.contains("no scramble needed"));
+        assert!(!screen.contains(&scramble));
+        assert!(screen.contains("cube: GAN16ui_FF89 · battery 80%"));
+        assert!(screen.contains("do this case on the cube"));
+        // The case's picture: its top face is three stickers wide.
+        assert!(screen.contains("██████"));
+        assert!(screen.contains("z cube is solved"));
+    }
+
+    #[test]
+    fn a_whole_solve_on_a_smart_cube_is_still_scrambled() {
+        let (app, _dir) = app_with_cube(None);
+
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("R U R' U' F2 D"));
+        assert!(screen.contains("scramble the cube, and its next turn starts the clock"));
+    }
+
+    #[test]
+    fn why_a_smart_cube_was_lost_is_said() {
+        let (mut app, _dir) = app_with(vec![]);
+        app.cube_update(crate::smartcube::Update::Status(Status::Lost(
+            "no cube found".into(),
+        )));
+
+        assert!(render(&app, 120, 40).contains("cube: no cube found"));
     }
 }

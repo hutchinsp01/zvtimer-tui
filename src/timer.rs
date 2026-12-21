@@ -70,6 +70,14 @@ impl Timer {
         };
     }
 
+    /// Starts the timer as of `at` with no hold, for a solve that something
+    /// other than the start key begins. Does nothing unless it is idle.
+    pub fn start(&mut self, at: Instant) {
+        if self.state == TimerState::Idle {
+            self.state = TimerState::Running { started: at };
+        }
+    }
+
     /// Abandons a hold in progress without starting the timer.
     pub fn cancel_hold(&mut self) {
         if matches!(self.state, TimerState::Holding { .. } | TimerState::Ready) {

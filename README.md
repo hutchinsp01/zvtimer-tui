@@ -35,7 +35,7 @@ has to be held before the timer is armed (300 ms by default).
 | `p`                   | Split the session at the selected solve         |
 | `s`                   | Open the session picker                         |
 | `t`                   | Choose what scrambles are of                    |
-| `m`                   | Time this session's solves in stages, or stop   |
+| `b`                   | Connect a smart cube, or let go of it           |
 | `q` / `ctrl-c`        | Quit                                            |
 
 ## Sessions
@@ -183,22 +183,89 @@ Both are yours rather than a session's: they are saved in the solves file as
 soon as they are changed, whether or not the menu is then cancelled, and
 apply in every session.
 
+## Smart cube
+
+`b` looks for a GAN smart cube over Bluetooth and follows it: the GAN 16 UI,
+and the others that speak the same protocol (14 UI, 12 UI Maglev). Turn a
+face to wake the cube first, and close anything else that is connected to
+it, since it only talks to one thing at a time. How that is going, and then
+the cube's name and battery, are shown under the scramble. `b` again lets go
+of the cube.
+
+The first time, macOS asks whether your terminal may use Bluetooth. It has
+to be allowed, in System Settings under Privacy & Security if it was once
+refused.
+
+### Cases
+
+With a cube connected and scrambles of OLL or PLL cases, there is nothing to
+scramble. The case to do is drawn under the clock, turned the way it is to
+be solved, and you do its algorithm on the cube as the cube is. The clock
+starts at the cube's first turn and stops by itself at the turn that would
+have solved the case.
+
+That works because the cube reports every turn: what your turns would have
+done to the case drawn can be worked out without the cube ever being in it.
+So the cube is never solved between cases, and needn't be. Its last layer
+ends up in a mess, which makes no difference. The cube can be held any way
+up, and turning the top layer first, or the whole cube, is fine.
+
+- **Solved**: the clock stops and the time is recorded, as soon as the last
+  layer would be oriented (OLL) or the cube solved but for a turn of the top
+  (PLL).
+- **Wrong algorithm**: if an algorithm is finished, leaving the first two
+  layers solved again, but the case isn't solved and the cube is then left
+  alone for two seconds, the solve is recorded as a DNF with the time of its
+  last turn. A pause before starting, or part of the way through, is not
+  taken for that.
+- **Giving up**: any key stops the clock and records a DNF. `d` takes the
+  DNF off again if the judging was wrong.
+- **Thrown away**: `esc` stops the clock and records nothing, for when the
+  cube was only being fiddled with. The same case is still to do.
+
+A turn only starts the clock while the cube's first two layers are solved,
+so putting them back after an algorithm went astray is left alone. Turns in
+the second after a solve are left alone too, for lining up the top layer.
+
+Holding space still works: the clock then starts when space is released,
+which counts the time taken to tell which case it is, and the cube stops it.
+
+Everything else is as without a cube: which cases come up and how often,
+their stats, and the algorithm shown for a case being learnt.
+
+### The whole cube
+
+With scrambles of the whole cube, the scramble is done on the cube as usual.
+The clock turns green once the cube is in the scrambled state, starts at the
+next turn, and stops when the cube is solved. Any key before that stops it
+as a DNF. The solve is timed in [stages](#stages) along the way.
+
+### If the cube has lost track
+
+A smart cube works out where its pieces are from the turns it has felt, and
+can come to be wrong, after which nothing here will agree with what is in
+your hands. Solve the cube and press `z` to say that it is solved now. That
+lasts until the cube is next connected; resetting it in GAN's own app is the
+lasting fix.
+
+Times are taken from when each turn's message arrives, which over Bluetooth
+is a few hundredths of a second after the turn.
+
 ## Stages
 
-`m` turns stages on or off for the current session. With them on a solve is
-timed in four parts: cross, F2L, OLL and PLL. Press any key as each is
-finished, and the fourth press stops the clock. The stages done so far are
-shown under the running clock, and between solves the stages of the newest
-solve are under its time, above the mean of each stage over the session.
+A whole solve done on a smart cube is timed in four stages as well: cross,
+F2L, OLL and PLL. Nothing is pressed. Each stage ends at the turn that first
+leaves it done, the cross on whichever face it is made on, and one that is
+skipped takes no time. The stages done so far are shown under the running
+clock, and between solves the stages of the newest solve are under its time,
+above the mean of each stage over the session.
 
-A press within half a second of the one before isn't counted, so a key held a
-moment too long can't end two stages. Reaching for the keyboard three more
-times makes a solve slower, so keep these solves in a session of their own.
+Solves timed from the keyboard, solves of a case and solves given up on have
+no stages.
 
 Stage times aren't part of a solve. They are all in the file's
-`zvtimerStageTimes` property, each under the solve's unix time, and whether a
-session has stages on is `zvtimerStages` in its `opt`. Deleting a solve
-leaves its stage times behind, where nothing reads them.
+`zvtimerStageTimes` property, each under the solve's unix time. Deleting a
+solve leaves its stage times behind, where nothing reads them.
 
 ## Solves file
 
@@ -246,7 +313,7 @@ repeat interval, typically 15–45 ms.
 | `pll.rs`      | The PLL cases, likewise                                      |
 | `cases.rs`    | Both sets of cases: tags, stats, memories and weights       |
 | `storage.rs`  | The csTimer-format file and the sessions in it               |
-| `stages.rs`   | Timing a solve in four stages, kept apart to be removable    |
+| `stages.rs`   | The four stages of a solve, told from a smart cube           |
 | `app.rs`      | Application state, key handling, prompts and the picker      |
 | `ui.rs`       | Drawing                                                      |
 | `terminal.rs` | Terminal setup and teardown                                  |
